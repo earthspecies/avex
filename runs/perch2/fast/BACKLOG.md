@@ -317,3 +317,33 @@ scale-up A = 384 x 128 at 4x steps (+as, +mt, +ss+mt, +as+fine, all, seed), scal
   Recipe parts at 96x500 (new_genus / new_family ROC-AUC; baseline 0.754, 0.759 / 0.791, 0.808): source 1.0 0.785 / 0.837;
   AudioSet 0.759 / 0.830; ss+mt 0.748 / 0.802. Mean teacher at 48 sp lowers both (0.722 / 0.757 vs ~0.74 / 0.77).
   Membership changes between runs -> added a fixed "all_birds" set for model-to-model comparison (needs a re-run of the back-fill).
+
+## 06:30 UTC (27 Nov): reference models on the repertoire sets; shift to a MEDIUM tier (1,536 species x 125, 22.5k steps)
+
+- Perch 2.0 on the 5 repertoire validation sets: 0.812 mean ROC-AUC (P@1 0.689) vs our baseline epoch 32 0.798 (0.650);
+  ahead on every set by 0.002-0.021. Otters 0.877 (same code) = suite value 0.876. AVEX effnet-all queued (job 109194).
+- Recipe v1 (with mean teacher) DIVERGED at full scale (mt loss 23 -> 260, species loss 19 -> 104 by epoch 3); v1b without mean
+  teacher is training (job 109168), val acc 0.224 / 0.273 at epochs 1-2 (baseline 0.238 / 0.278).
+- Mean teacher at 1,536 sp: mt loss rises through training (15 -> 27) with no gain on any metric; no blow-up in 5.7k steps.
+  Hypothesis: the teacher target contradicts the labels (unsure teacher pushes the labelled class down) and the summed BCE over
+  thousands of classes amplifies it. New stabilisers (mean_teacher.label_floor / topk / cap_ratio / start_step).
+- User direction: the understanding grid is enough for now; test whether the promising small findings scale at medium size,
+  incl. mean teacher with pseudolabels and the fine call-type head. Medium tier U_*: baseline L_S1536_R125; + src1, fine,
+  src1+fine, AudioSet, ss (full-model teacher store, 10%), ss+mt (plain / label_floor / +topk50 / fully stabilised), recipe.
+
+## 09:05 UTC (27 Nov): budget +8 H100; novel small-scale batch (Z_), medium tier (U_, 1,536 sp x 125), reference models
+
+- Reference on the 5 repertoire sets (mean ROC-AUC): Perch 2.0 0.812, our baseline (ep 32/40) 0.798/0.796, AVEX effnet-all 0.767.
+- Baseline finished (45 epochs). Epoch 40 BirdSet 7-set: cmAP 0.477, AUROC 0.899, in-set top-1 0.719 (Perch 2.0: 0.431 / 0.908 / 0.665).
+- AUROC mining (fast runs): pseudolabels +0.005, steps and backbone size up; AudioSet in the mix -0.007..-0.009 POW AUROC.
+- MEDIUM tier (baseline seeds: POW 0.531/0.538, Dart 0.627/0.630, unseen 0.490/0.502, rep 0.779/0.769):
+  * U_ss (Dartmouth pseudolabels from the FULL model, 10%): POW +0.061, Dart +0.057, unseen +0.025, rep -0.006  <- largest effect so far
+  * U_ssmt_floor_top50: +0.044 / +0.047 (mean teacher on top subtracts); U_mt_stable: neutral (stable, no gain); plain mt: transfer -0.02
+  * U_src1: rep +0.015, unseen -0.030; U_fine: neutral; U_as: POW -0.029, Dart -0.043, rep +0.013
+  * U_recipe (AudioSet + ss + src1 + fine): rep 0.803 (+0.024), soundscapes ~0 (AudioSet cancels the pseudolabel gain)
+- FAST (96 x 500): reverb 30% POW +0.026 (1 seed), low-pass neutral; same-recording contrastive hurts badly with or without a
+  projection head (unseen P@1 -0.07..-0.15: other recordings of the same species are pushed apart) -> dropped;
+  asymmetric loss gamma 2: POW -0.034, unseen +0.029; positive-only pseudolabels: Dart -0.056 (the teacher's negatives matter);
+  Xeno-Canto strong human labels at 25%: slightly negative everywhere (store is dominated by a few European species);
+  AudioSet share 10/class: unseen +0.019, rep +0.012, Dart -0.023.
+- Queued: reverb replicates/strength, medium-tier pseudolabel share sweep + seed + with src1 / reverb.

@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 import torch.nn as nn
@@ -31,6 +31,47 @@ from avex.models.efficientnet import Model as EfficientNet
 logger = logging.getLogger(__name__)
 
 LINEAR_HEADS = ("species", "audioset", "calltype", "lifestage", "fine")
+
+
+class ReconDecoder(nn.Module):
+    """Light decoder from one or more backbone stages back to the (1, F, T) log-mel.
+
+    Each tapped stage is projected to ``hidden`` channels (1x1 conv), upsampled to the finest
+    tapped resolution and summed; a GELU / 3x3 conv / GELU / 1x1 conv block predicts
+    ``stride**2`` values per cell, which a pixel shuffle puts back on the spectrogram grid.
+    """
+
+    def __init__(self, in_chs: List[int], strides: List[int], hidden: int = 256) -> None:
+        super().__init__()
+        self.out_stride = int(min(strides))
+        self.lat = nn.ModuleList([nn.Conv2d(c, hidden, 1) for c in in_chs])
+        self.body = nn.Sequential(
+            nn.GELU(),
+            nn.Conv2d(hidden, hidden, 3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(hidden, self.out_stride * self.out_stride, 1),
+        )
+        self.shuffle = nn.PixelShuffle(self.out_stride)
+
+    def forward(self, taps: List[torch.Tensor], n_f: int, n_t: int) -> torch.Tensor:
+        """Decode tapped feature maps (finest first) to a (B, 1, n_f, n_t) spectrogram (float32).
+
+        Returns
+        -------
+        torch.Tensor
+            Predicted log-mel (B, 1, n_f, n_t).
+        """
+        size = taps[0].shape[-2:]
+        x = None
+        for f, lat in zip(taps, self.lat, strict=True):
+            y = lat(f)
+            if y.shape[-2:] != size:
+                y = F.interpolate(y, size=size, mode="nearest")
+            x = y if x is None else x + y
+        y = self.shuffle(self.body(x)).float()
+        if y.size(-2) < n_f or y.size(-1) < n_t:
+            y = F.pad(y, (0, max(0, n_t - y.size(-1)), 0, max(0, n_f - y.size(-2))))
+        return y[..., :n_f, :n_t]
 
 
 class Model(EfficientNet):
@@ -86,6 +127,8 @@ class Model(EfficientNet):
         compile_backbone: bool = False,
         species_bias_init: Optional[float] = None,
         specaug: Optional[Dict[str, float]] = None,
+        contrast_dim: int = 0,
+        recon: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(
             num_classes=None,
@@ -132,6 +175,35 @@ class Model(EfficientNet):
             self.source_proj = nn.Linear(self.feat_dim, source_rank, bias=False)
             self.source_out = nn.Linear(source_rank, self.num_sources)
 
+        # Optional projection head for the same-recording contrastive loss: the contrastive objective acts on
+        # this projection, not on the embedding itself (which it otherwise turns into a recording-ID code).
+        if contrast_dim and contrast_dim > 0:
+            self.contrast_proj = nn.Sequential(
+                nn.Linear(self.feat_dim, 1024), nn.ReLU(inplace=True), nn.Linear(1024, int(contrast_dim))
+            )
+
+        # Optional masked log-mel reconstruction (MAE-style, see ReconDecoder); built only when the
+        # ``multihead.recon`` block is given with a mode other than "off".
+        self.recon_cfg = dict(recon) if recon else None
+        if self.recon_cfg is not None and str(self.recon_cfg.get("mode", "same")) == "off":
+            self.recon_cfg = None
+        self.recon_taps: List[int] = []
+        if self.recon_cfg is not None:
+            n_stage = len(self.model.features)
+            taps = self.recon_cfg.get("tap", [-1])
+            taps = [taps] if isinstance(taps, int) else list(taps)
+            self.recon_taps = sorted({int(t) % n_stage for t in taps})
+            chans, strides = self._probe_stages(self.recon_taps)
+            self.recon_decoder = ReconDecoder(chans, strides, int(self.recon_cfg.get("hidden", 256)))
+            logger.info(
+                "Reconstruction decoder: taps=%s channels=%s strides=%s cfg=%s (%.2fM params)",
+                self.recon_taps,
+                chans,
+                strides,
+                self.recon_cfg,
+                sum(p.numel() for p in self.recon_decoder.parameters()) / 1e6,
+            )
+
         self.to(self.device)
         # channels-last convolutions are markedly faster for EfficientNet under mixed precision;
         # weights and outputs are unchanged.
@@ -145,6 +217,13 @@ class Model(EfficientNet):
                 logger.info("Backbone feature extractor will be compiled with torch.compile")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("torch.compile unavailable (%s); running the backbone uncompiled", exc)
+        # Reconstruction from an earlier stage: a compiled variant that also returns the tapped stages.
+        self._compiled_tapped = None
+        if compile_backbone and self.recon_cfg is not None and self.recon_taps != [len(self.model.features) - 1]:
+            try:
+                object.__setattr__(self, "_compiled_tapped", torch.compile(self._tapped_features))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("torch.compile of the tapped feature path failed (%s); running it uncompiled", exc)
         if self.has_heads:
             n_head = sum(p.numel() for n, p in self.named_parameters() if not n.startswith("model."))
             logger.info(
@@ -222,10 +301,130 @@ class Model(EfficientNet):
         eye = torch.eye(self.num_prototypes, device=gram.device).unsqueeze(0)
         return ((gram - eye) ** 2).sum(dim=(1, 2)).mean()
 
+    # ---------------- optional masked reconstruction ---------------- #
+    @torch.no_grad()
+    def _probe_stages(self, taps: List[int]) -> tuple:
+        """Channels and stride of each tapped stage (one dummy pass in eval mode, no state change).
+
+        Returns
+        -------
+        tuple[list[int], list[int]]
+            Output channels and strides (relative to the spectrogram) of the tapped stages.
+        """
+        was = self.model.training
+        self.model.eval()
+        dev = next(self.model.parameters()).device
+        x = torch.zeros(1, 3, 128, 128, device=dev)
+        chans, strides = [], []
+        for i, stage in enumerate(self.model.features):
+            x = stage(x)
+            if i in taps:
+                chans.append(int(x.size(1)))
+                strides.append(max(1, 128 // int(x.size(2))))
+        self.model.train(was)
+        return chans, strides
+
+    def _tapped_features(self, spec: torch.Tensor) -> tuple:
+        """Run the feature stack, keeping the tapped stages' outputs.
+
+        Returns
+        -------
+        tuple[torch.Tensor, list[torch.Tensor]]
+            Final feature map and the tapped stage outputs (finest first).
+        """
+        taps = []
+        x = spec
+        for i, stage in enumerate(self.model.features):
+            x = stage(x)
+            if i in self.recon_taps:
+                taps.append(x)
+        return x, taps
+
+    def _recon_mask_target(self, spec: torch.Tensor, target_spec: Optional[torch.Tensor], mask_ratio: float) -> tuple:
+        """Patch-mask the input and build the per-patch normalised target.
+
+        Returns
+        -------
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+            Masked input (B, 3, F, T), target (B, 1, F, T) and loss weight (B, 1, F, T): the masked
+            cells, or every cell when ``mask_ratio`` is 0 (plain auto-encoding).
+        """
+        cfg = self.recon_cfg
+        p = int(cfg.get("patch", 16))
+        b, _, n_f, n_t = spec.shape
+        tgt = (target_spec if target_spec is not None else spec)[:, :1].detach().float()
+        gf, gt = -(-n_f // p), -(-n_t // p)
+        padded = F.pad(tgt, (0, gt * p - n_t, 0, gf * p - n_f), mode="replicate")
+        cells = padded.view(b, 1, gf, p, gt, p)
+        mean = cells.mean(dim=(3, 5), keepdim=True)
+        var = cells.var(dim=(3, 5), keepdim=True, unbiased=False)
+        eps = float(cfg.get("norm_eps", 1e-2)) * tgt.var().clamp_min(1e-8)
+        if bool(cfg.get("norm_pix", True)):
+            cells = (cells - mean) / (var + eps).sqrt()
+        target = cells.view(b, 1, gf * p, gt * p)[..., :n_f, :n_t]
+        if mask_ratio <= 0:
+            return spec, target, torch.ones_like(target)
+        n_mask = int(round(mask_ratio * gf * gt))
+        rank = torch.rand(b, gf * gt, device=spec.device).argsort(dim=1).argsort(dim=1)
+        pm = (rank < n_mask).view(b, 1, gf, 1, gt, 1).expand(b, 1, gf, p, gt, p)
+        pm = pm.reshape(b, 1, gf * p, gt * p)[..., :n_f, :n_t]
+        floor = spec.amin(dim=(1, 2, 3), keepdim=True)
+        masked = torch.where(pm, floor, spec)
+        return masked, target, pm.float()
+
+    def _features_for_recon(self, spec: torch.Tensor) -> tuple:
+        """Final feature map plus the tapped stages (finest first).
+
+        Returns
+        -------
+        tuple[torch.Tensor, list[torch.Tensor]]
+            ``feats`` (B, C, F', T') and the decoder inputs.
+        """
+        last = len(self.model.features) - 1
+        if self.recon_taps == [last]:
+            if self._compiled_features is not None:
+                feats = self._compiled_features(spec)
+            else:
+                feats = self.model.features(spec)
+            return feats, [feats]
+        fn = getattr(self, "_compiled_tapped", None) or self._tapped_features
+        return fn(spec)
+
+    def recon_forward(self, x: torch.Tensor, target_x: Optional[torch.Tensor] = None) -> Dict[str, torch.Tensor]:
+        """Separate masked-view pass for the reconstruction loss (``recon.mode: separate``).
+
+        Returns
+        -------
+        dict[str, torch.Tensor]
+            ``recon_pred``, ``recon_target``, ``recon_mask`` (each (B, 1, F, T)).
+        """
+        spec = self.process_audio(x)
+        tspec = self.process_audio(target_x) if target_x is not None else None
+        ratio = float(self.recon_cfg.get("mask_ratio", 0.6))
+        spec, target, weight = self._recon_mask_target(spec, tspec, ratio)
+        spec = spec.contiguous(memory_format=torch.channels_last)
+        # The masked view must not move the BatchNorm running statistics used at evaluation
+        # (recon.keep_bn_stats, default true): momentum 0 during this pass leaves them unchanged (restoring
+        # them afterwards in place would break autograd, which saves the buffers for the backward pass).
+        saved = []
+        if bool(self.recon_cfg.get("keep_bn_stats", True)) and self.training:
+            for mod in self.model.features.modules():
+                if isinstance(mod, nn.modules.batchnorm._BatchNorm) and mod.track_running_stats:
+                    saved.append((mod, mod.momentum))
+                    mod.momentum = 0.0
+        try:
+            _, taps = self._features_for_recon(spec)
+        finally:
+            for mod, mom in saved:
+                mod.momentum = mom
+        pred = self.recon_decoder(taps, target.size(-2), target.size(-1))
+        return {"recon_pred": pred, "recon_target": target, "recon_mask": weight}
+
     def forward(
         self,
         x: torch.Tensor,
         padding_mask: Optional[torch.Tensor] = None,
+        recon_target_wav: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
         """Run the backbone and, if heads are configured, every head.
 
@@ -235,21 +434,33 @@ class Model(EfficientNet):
             Waveforms (B, T).
         padding_mask : torch.Tensor | None
             Unused (kept for API compatibility).
+        recon_target_wav : torch.Tensor | None
+            Optional waveforms whose log-mel is the reconstruction target (default: ``x``).
 
         Returns
         -------
         torch.Tensor | dict[str, torch.Tensor]
             The feature map (B, C, F, T) for a head-less model; otherwise a dict with
-            ``embedding`` (B, C) and one logits tensor per head.
+            ``embedding`` (B, C) and one logits tensor per head (plus ``recon_*`` tensors in
+            training when the reconstruction decoder runs on this pass).
         """
         if not self.has_heads:
             return super().forward(x, padding_mask)  # (B, C, F, T)
 
         spec = self.process_audio(x)
+        rcfg = getattr(self, "recon_cfg", None)
+        recon_on = self.training and rcfg is not None and str(rcfg.get("mode", "same")) in ("same", "none")
+        if recon_on:
+            # "same": the supervised input itself is patch-masked; "none": plain auto-encoding.
+            ratio = 0.0 if str(rcfg.get("mode", "same")) == "none" else float(rcfg.get("mask_ratio", 0.3))
+            tspec = self.process_audio(recon_target_wav) if recon_target_wav is not None else None
+            spec, r_target, r_weight = self._recon_mask_target(spec, tspec, ratio)
         if self.training and self.specaug:
             spec = self._spec_augment(spec)
         spec = spec.contiguous(memory_format=torch.channels_last)
-        if self.gradient_checkpointing and self.training:
+        if recon_on:
+            feats, r_taps = self._features_for_recon(spec)
+        elif self.gradient_checkpointing and self.training:
             feats = self._checkpointed_features(spec)
         elif self._compiled_features is not None:
             feats = self._compiled_features(spec)  # (B, C, F, T)
@@ -265,4 +476,8 @@ class Model(EfficientNet):
             out["proto"] = self.prototype_logits(feats.detach())
         if self.num_sources > 0:
             out["source"] = self.source_out(self.source_proj(z))
+        if recon_on:
+            out["recon_pred"] = self.recon_decoder(r_taps, r_target.size(-2), r_target.size(-1))
+            out["recon_target"] = r_target
+            out["recon_mask"] = r_weight
         return out

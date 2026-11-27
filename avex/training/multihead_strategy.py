@@ -18,6 +18,7 @@ All settings live under ``model_spec.extra_config["multihead"]`` (see ``MultiHea
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
@@ -40,6 +41,7 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "distill": 0.0,
     # Mean teacher (off by default): consistency with an EMA copy of the model, see MultiHeadSettings.
     "mt_logit": 0.0,
+    "cola": 0.0,
     # KoLeo regulariser (DINOv2: 0.1): spreads the L2-normalised embeddings within the batch,
     # -mean(log(distance to the nearest other embedding)).
     "koleo": 0.0,
@@ -49,6 +51,8 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "audioset": 1.0,
     "calltype": 0.5,
     "lifestage": 0.5,
+    # Masked log-mel reconstruction through the optional decoder (multihead.recon block, see MultiHeadSettings).
+    "recon": 0.0,
 }
 # How a head treats a mix whose components are not all labelled for that head:
 #   any -> train on the labelled components' classes;  all -> mask the example.
@@ -76,6 +80,22 @@ class MultiHeadSettings:
     # Random gain before mixing: with probability gain_prob scale an example by U(gain_db) dB.
     gain_prob: float = 0.0
     gain_db: Tuple[float, float] = (-18.0, 6.0)
+    # Channel augmentations on the GPU, applied per example before mixing (so each mixed component gets its own):
+    #   lowpass - with probability p remove everything above a random cut-off (log-uniform in hz), as distance and
+    #             cheap recorders do; reverb - with probability p convolve with a synthetic exponentially decaying
+    #             noise tail of random RT60 (seconds), then restore the original level.
+    lowpass_prob: float = 0.0
+    lowpass_hz: Tuple[float, float] = (2500.0, 12000.0)
+    reverb_prob: float = 0.0
+    reverb_rt60: Tuple[float, float] = (0.2, 1.2)
+    # Same-recording contrastive loss (loss_weights.cola): on 10 s training batches the two 5 s halves of each
+    # unmixed clip are embedded separately and must find each other among the batch (InfoNCE on the embedding).
+    cola_temp: float = 0.1
+    # Species BCE variants: weight of the unlisted classes on pseudolabelled soundscape items (1 = plain negatives,
+    # 0 = positive-only pseudolabels), and asymmetric focusing of negatives (0 = off; Ridnik et al. use 4).
+    ss_neg_weight: float = 1.0
+    asl_gamma_neg: float = 0.0
+    asl_margin: float = 0.05
     # Recordist-listed background species in the BCE species loss: none | mask | soft | positive.
     bg_listed_mode: str = "none"
     bg_listed_value: float = 0.5
@@ -95,6 +115,23 @@ class MultiHeadSettings:
     mt_ramp_steps: int = 500
     # mean_teacher.track: keep the EMA weights even with both loss weights at 0 (weight-EMA evaluation only).
     mt_track: bool = False
+    # Stabilisers for large label spaces (all off by default; see runs/perch2/fast/BACKLOG.md, 27 Nov):
+    #   label_floor - the teacher target never goes below the example's own labels / soundscape pseudolabels
+    #                 (otherwise an unsure teacher pushes the student's logit for the labelled class down);
+    #   topk        - only the teacher's k most probable classes per example (plus the labelled ones) are trained;
+    #   cap_ratio   - the mean-teacher term is scaled so it never exceeds cap_ratio x the species loss;
+    #   start_step  - no mean-teacher loss before this step (the ramp starts there).
+    mt_label_floor: bool = False
+    mt_topk: int = 0
+    mt_cap_ratio: float = 0.0
+    mt_start_step: int = 0
+    # Masked reconstruction (loss_weights.recon; the decoder is built by the model from the same
+    # multihead.recon block: mode none|same|separate, mask_ratio, patch, tap, hidden, norm_pix):
+    #   recon_mode   - "same": the supervised input is patch-masked and reconstructed on the same pass;
+    #                  "none": plain auto-encoding of the input; "separate": an extra pass on a masked view;
+    #   recon_target - "mix": the log-mel of the (mixed) model input; "clean": of the example's own unmixed clip.
+    recon_mode: str = "off"
+    recon_target: str = "mix"
 
     @classmethod
     def from_dict(cls, cfg: Optional[Dict[str, Any]]) -> "MultiHeadSettings":
@@ -134,6 +171,17 @@ class MultiHeadSettings:
         gain = cfg.get("gain") or {}
         out.gain_prob = float(gain.get("prob", out.gain_prob))
         out.gain_db = tuple(gain.get("db", out.gain_db))
+        lp = cfg.get("lowpass") or {}
+        out.lowpass_prob = float(lp.get("prob", out.lowpass_prob))
+        out.lowpass_hz = tuple(lp.get("hz", out.lowpass_hz))
+        rv = cfg.get("reverb") or {}
+        out.reverb_prob = float(rv.get("prob", out.reverb_prob))
+        out.reverb_rt60 = tuple(rv.get("rt60", out.reverb_rt60))
+        out.cola_temp = float((cfg.get("cola") or {}).get("temp", out.cola_temp))
+        out.ss_neg_weight = float(cfg.get("ss_neg_weight", out.ss_neg_weight))
+        asl = cfg.get("asl") or {}
+        out.asl_gamma_neg = float(asl.get("gamma_neg", out.asl_gamma_neg))
+        out.asl_margin = float(asl.get("margin", out.asl_margin))
         mix = cfg.get("mixup") or {}
         out.mixup_n = int(mix.get("n", out.mixup_n))
         out.mixup_alpha = float(mix.get("alpha", out.mixup_alpha))
@@ -143,6 +191,16 @@ class MultiHeadSettings:
         out.mt_ema = float(mt.get("ema", out.mt_ema))
         out.mt_ramp_steps = int(mt.get("ramp_steps", out.mt_ramp_steps))
         out.mt_track = bool(mt.get("track", out.mt_track))
+        out.mt_label_floor = bool(mt.get("label_floor", out.mt_label_floor))
+        out.mt_topk = int(mt.get("topk", out.mt_topk))
+        out.mt_cap_ratio = float(mt.get("cap_ratio", out.mt_cap_ratio))
+        out.mt_start_step = int(mt.get("start_step", out.mt_start_step))
+        rc = cfg.get("recon") or {}
+        if rc:
+            out.recon_mode = str(rc.get("mode", "same"))
+            out.recon_target = str(rc.get("target", "mix"))
+            if out.recon_mode not in ("off", "none", "same", "separate") or out.recon_target not in ("mix", "clean"):
+                raise ValueError(f"recon.mode must be off|none|same|separate and recon.target mix|clean, got {rc}")
         return out
 
 
@@ -249,8 +307,14 @@ def index_set_bce(
     listed_value: float = 0.5,
     soft: Optional[torch.Tensor] = None,
     soft_valid: Optional[torch.Tensor] = None,
+    soft_neg_weight: float = 1.0,
+    asl_gamma_neg: float = 0.0,
+    asl_margin: float = 0.05,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sigmoid BCE against the multi-hot set of each example's class indices.
+
+    ``soft_neg_weight`` < 1 down-weights the classes a pseudolabelled example does not list;
+    ``asl_gamma_neg`` > 0 switches on asymmetric focusing of the negatives (margin ``asl_margin``).
 
     ``soft`` (B, C): teacher probabilities of pseudolabelled soundscape audio in the example;
     the target becomes the element-wise maximum with them. ``soft_valid`` (B,) marks examples
@@ -296,6 +360,16 @@ def index_set_bce(
     if soft is not None:
         target = torch.maximum(target, soft.to(target.dtype))
     per_cls = F.binary_cross_entropy_with_logits(logits.float(), target, reduction="none")
+    if asl_gamma_neg > 0:
+        # Asymmetric loss (Ridnik et al. 2021): easy negatives are down-weighted by p_m ** gamma, with a
+        # probability margin; positives are untouched.
+        p_m = (torch.sigmoid(logits.float()) - asl_margin).clamp_min(0.0)
+        per_cls = torch.where(target > 0, per_cls, per_cls * p_m.detach() ** asl_gamma_neg)
+    if soft_valid is not None and soft_neg_weight < 1.0:
+        # Pseudolabelled items: classes the teacher did not flag are uncertain, not negative.
+        down = soft_valid[:, None] & (target <= 0)
+        w_neg = torch.where(down, torch.full_like(per_cls, soft_neg_weight), torch.ones_like(per_cls))
+        weight = w_neg if weight is None else weight * w_neg
     per_ex = (per_cls * weight).sum(dim=1) if weight is not None else per_cls.sum(dim=1)
     loss = per_ex[valid].mean()
     with torch.no_grad():
@@ -374,6 +448,43 @@ class MultiHeadStrategy(TrainingStrategy):
             self.additional_difficulty = float(diff.mean())
 
     @torch.no_grad()
+    def _channel_augment(self, wav: torch.Tensor, sr: int) -> torch.Tensor:
+        """Random low-pass and synthetic reverberation, per example, in the frequency domain.
+
+        Returns
+        -------
+        torch.Tensor
+            Waveforms of the same shape and (for reverberation) the same RMS level.
+        """
+        s = self.settings
+        b, n = wav.shape
+        spec = torch.fft.rfft(wav.float(), dim=1)
+        freqs = torch.fft.rfftfreq(n, d=1.0 / sr).to(wav.device)
+        if s.lowpass_prob > 0:
+            lo, hi = float(s.lowpass_hz[0]), float(s.lowpass_hz[1])
+            cut = torch.exp(torch.empty(b, 1, device=wav.device).uniform_(math.log(lo), math.log(hi)))
+            apply = torch.rand(b, 1, device=wav.device) < s.lowpass_prob
+            # 4th-order Butterworth magnitude response
+            gain = 1.0 / torch.sqrt(1.0 + (freqs[None, :] / cut) ** 8)
+            spec = spec * torch.where(apply, gain, torch.ones_like(gain))
+        if s.reverb_prob > 0:
+            rt = torch.empty(b, 1, device=wav.device).uniform_(float(s.reverb_rt60[0]), float(s.reverb_rt60[1]))
+            m = int(1.5 * sr)
+            t = torch.arange(m, device=wav.device)[None, :] / sr
+            tail = torch.randn(b, m, device=wav.device) * torch.exp(-6.9078 * t / rt)  # -60 dB at t = RT60
+            tail[:, 0] = 0.0
+            wet = 10.0 ** (torch.empty(b, 1, device=wav.device).uniform_(-12.0, 0.0) / 20.0)
+            ir = torch.zeros(b, n, device=wav.device)
+            ir[:, 0] = 1.0
+            ir[:, :m] = ir[:, :m] + wet * tail / tail.norm(dim=1, keepdim=True).clamp_min(1e-6)
+            apply = torch.rand(b, 1, device=wav.device) < s.reverb_prob
+            h = torch.fft.rfft(ir, dim=1)
+            spec = spec * torch.where(apply, h, torch.ones_like(h))
+        out = torch.fft.irfft(spec, n=n, dim=1)
+        rms_in = wav.float().pow(2).mean(1, keepdim=True).sqrt()
+        rms_out = out.pow(2).mean(1, keepdim=True).sqrt().clamp_min(1e-8)
+        return (out * (rms_in / rms_out).clamp(max=10.0)).to(wav.dtype)
+
     def _teacher_forward(self, core: nn.Module, wav: torch.Tensor, run: bool = True) -> Dict[str, torch.Tensor] | None:
         """Update the EMA teacher from the student and run it on the unmixed clips.
 
@@ -432,6 +543,9 @@ class MultiHeadStrategy(TrainingStrategy):
             g_db = torch.empty(bsz, 1, device=device).uniform_(float(s.gain_db[0]), float(s.gain_db[1]))
             apply = torch.rand(bsz, 1, device=device) < s.gain_prob
             wav = wav * torch.where(apply, 10.0 ** (g_db / 20.0), torch.ones_like(g_db))
+        if model.training and (getattr(s, "lowpass_prob", 0) > 0 or getattr(s, "reverb_prob", 0) > 0):
+            wav = self._channel_augment(wav, int(getattr(core, "sample_rate", 0) or 32000))
+        clean_wav = wav
         mt_on = model.training and (w.get("mt_logit", 0) != 0 or w.get("mt_embed", 0) != 0)
         t_out = self._teacher_forward(core, wav) if mt_on else None
         if model.training and not mt_on and getattr(s, "mt_track", False):
@@ -443,7 +557,11 @@ class MultiHeadStrategy(TrainingStrategy):
                 mixed = mixed + mix_w[:, k : k + 1] * wav[idx[:, k]]
             wav = mixed
 
-        out = model(wav, padding_mask=batch.get("padding_mask"))
+        recon_mode = getattr(s, "recon_mode", "off") if model.training and hasattr(core, "recon_decoder") else "off"
+        recon_kw = {}
+        if recon_mode in ("same", "none") and getattr(s, "recon_target", "mix") == "clean":
+            recon_kw["recon_target_wav"] = clean_wav
+        out = model(wav, padding_mask=batch.get("padding_mask"), **recon_kw)
 
         total = wav.new_zeros(())
         metrics: Dict[str, float] = {"mix_n": active.sum(dim=1).float().mean().item()}
@@ -499,8 +617,14 @@ class MultiHeadStrategy(TrainingStrategy):
                     "soft": (batch["mh_soft"][idx] * act).amax(dim=1),
                     "soft_valid": (batch["mh_soft_only"][idx] & active).any(dim=1),
                 }
+                if getattr(s, "ss_neg_weight", 1.0) < 1.0:
+                    neg_kw["soft_neg_weight"] = float(s.ss_neg_weight)
+            if use_bce and getattr(s, "asl_gamma_neg", 0.0) > 0:
+                neg_kw = {**neg_kw, "asl_gamma_neg": float(s.asl_gamma_neg), "asl_margin": float(s.asl_margin)}
             loss, valid, acc = set_loss(out[head], tgt, comp_valid, head_active, s.mix_rules[head], **neg_kw)
             add(head, loss)
+            if head == "species":
+                sp_loss, sp_tgt, sp_valid, sp_soft = loss.detach(), tgt, comp_valid, neg_kw.get("soft")
             metrics[f"acc_{head}"] = float(acc)
             metrics[f"frac_{head}"] = valid.float().mean().item()
             if head == "species" and model.training and os.environ.get("AVEX_ADAPT_FILE"):
@@ -543,20 +667,67 @@ class MultiHeadStrategy(TrainingStrategy):
             dist = torch.cdist(z, z) + torch.eye(bsz, device=device) * 10.0
             add("koleo", -torch.log(dist.min(dim=1).values + 1e-8).mean())
 
+        # ---------------- same-recording contrastive (COLA-style) ---------------- #
+        if model.training and w.get("cola", 0) != 0 and clean_wav.size(-1) >= 2 * 5 * 32000 - 8 and bsz > 2:
+            half = clean_wav.size(-1) // 2
+            views = torch.cat([clean_wav[:, :half], clean_wav[:, half : 2 * half]], dim=0)
+            z = core(views)["embedding"].float()
+            if hasattr(core, "contrast_proj"):
+                z = core.contrast_proj(z)
+            z = F.normalize(z, dim=1)
+            sim = z[:bsz] @ z[bsz:].T / float(getattr(s, "cola_temp", 0.1))
+            tgt_i = torch.arange(bsz, device=device)
+            cola = 0.5 * (F.cross_entropy(sim, tgt_i) + F.cross_entropy(sim.T, tgt_i))
+            add("cola", cola)
+            metrics["acc_cola"] = float((sim.argmax(1) == tgt_i).float().mean())
+
+        # ---------------- masked log-mel reconstruction ---------------- #
+        if recon_mode != "off":
+            rc = out
+            if recon_mode == "separate":
+                tgt_wav = clean_wav if getattr(s, "recon_target", "mix") == "clean" else None
+                rc = core.recon_forward(wav, tgt_wav)
+            if "recon_pred" in rc:
+                err = (rc["recon_pred"].float() - rc["recon_target"].float()) ** 2
+                m = rc["recon_mask"].float()
+                add("recon", (err * m).sum() / m.sum().clamp_min(1.0))
+                metrics["recon_frac"] = float(m.mean())
+
         # ---------------- mean teacher ---------------- #
         if t_out is not None:
-            ramp = min(1.0, self._train_steps / max(1, s.mt_ramp_steps))
+            start = getattr(s, "mt_start_step", 0)
+            ramp = min(1.0, max(0.0, (self._train_steps - start) / max(1, s.mt_ramp_steps)))
             act = active.unsqueeze(-1)
             if w.get("mt_logit", 0) != 0 and "species" in out:
                 t_logit = t_out["species"].float()[idx]  # (B, K, C)
                 if s.species_loss == "bce":
                     target = (torch.sigmoid(t_logit) * act).amax(dim=1)
-                    mt = F.binary_cross_entropy_with_logits(out["species"].float(), target, reduction="none").sum(1)
+                    labelled = None
+                    if (getattr(s, "mt_label_floor", False) or getattr(s, "mt_topk", 0)) and "sp_tgt" in locals():
+                        labelled = torch.zeros_like(target).scatter_reduce(
+                            1, sp_tgt.clamp_min(0), sp_valid.float(), reduce="amax", include_self=True
+                        )
+                        if sp_soft is not None:
+                            labelled = torch.maximum(labelled, sp_soft.to(labelled.dtype))
+                    if getattr(s, "mt_label_floor", False) and labelled is not None:
+                        target = torch.maximum(target, labelled)
+                    per_cls = F.binary_cross_entropy_with_logits(out["species"].float(), target, reduction="none")
+                    k = getattr(s, "mt_topk", 0)
+                    if k and k < target.size(1):
+                        keep = torch.zeros_like(target).scatter_(1, target.topk(k, dim=1).indices, 1.0)
+                        if labelled is not None:
+                            keep = torch.maximum(keep, (labelled > 0).float())
+                        per_cls = per_cls * keep
+                    mt = per_cls.sum(1)
                 else:
                     wk = (mix_w * active).unsqueeze(-1)
                     target = (F.softmax(t_logit, dim=-1) * wk).sum(1) / wk.sum(1).clamp_min(1e-6)
                     mt = -(target * F.log_softmax(out["species"].float(), dim=1)).sum(1)
-                total = total + ramp * w["mt_logit"] * mt.mean()
+                scale = 1.0
+                cap = getattr(s, "mt_cap_ratio", 0.0)
+                if cap > 0 and "sp_loss" in locals():
+                    scale = float(torch.clamp(cap * sp_loss / mt.mean().detach().clamp_min(1e-6), max=1.0))
+                total = total + ramp * scale * w["mt_logit"] * mt.mean()
                 metrics["loss_mt_logit"] = float(mt.mean().detach())
             if w.get("mt_embed", 0) != 0:
                 t_emb = (t_out["embedding"].float()[idx] * (mix_w * active).unsqueeze(-1)).sum(1)

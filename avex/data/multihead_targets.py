@@ -164,6 +164,14 @@ class MultiHeadTargetsConfig(BaseModel):
     # Finer-grained auxiliary task: one class per (species, set of coarse call types), for rows
     # that have both. Adds the single-index head "fine".
     fine_labels: bool = False
+    # Finer-grained auxiliary task from an external per-recording label file (e.g. clusters of
+    # each species' training clips, scripts/perch2/fineclusters_cluster.py): a parquet with
+    # columns ``key`` (``xc:<xc_id>`` / ``inat:<originals_path stem>`` as for pseudolabels, else
+    # ``path:<fine_label_path_feature>``), ``species`` and ``cluster``. One "fine" class per
+    # (species, cluster); rows whose species differs from the file's get no fine label.
+    # Takes precedence over ``fine_labels``. Off (None) by default.
+    fine_label_path: str | None = None
+    fine_label_path_feature: str = "32khz_path"
     # Drop rows where any of these columns is null/empty (e.g. recordings without a pre-resampled
     # 32 kHz file: their originals can be mp3/m4a, which the loader cannot decode from GCS).
     require_features: list[str] = Field(default_factory=list)
@@ -446,6 +454,9 @@ class MultiHeadTargets:
                 .fill_null(-1)
                 .alias("mh_fine")
             ).drop("_mh_fine_key")
+        fine_stats: dict[str, Any] = {}
+        if getattr(cfg, "fine_label_path", None):
+            df, maps["fine"], fine_stats = self._join_fine_labels(df, pinned.get("fine"))
         pseudo_stats: dict[str, Any] = {}
         if cfg.pseudolabel_path:
             df, pseudo_stats = self._join_pseudolabels(df, maps["species"])
@@ -476,7 +487,7 @@ class MultiHeadTargets:
             "num_sources": num_sources,
             "label_map": maps["species"],
             "num_classes": len(maps["species"]),
-            "stats": {**stats, **pseudo_stats},
+            "stats": {**stats, **pseudo_stats, **fine_stats},
             "has_pseudolabels": bool(cfg.pseudolabel_path),
         }
         if is_polars:
@@ -552,6 +563,73 @@ class MultiHeadTargets:
         }
         logger.warning("multihead_targets pseudolabels: %s", stats)
         return df, stats
+
+    def _join_fine_labels(
+        self,
+        df: Any,  # noqa: ANN401
+        pinned: dict[str, int] | None,
+    ) -> tuple[Any, dict[str, int], dict]:  # noqa: ANN401
+        """Attach per-recording fine classes from ``fine_label_path`` (see the config field).
+
+        Returns
+        -------
+        tuple[Any, dict[str, int], dict]
+            The frame with an ``mh_fine`` column (``-1`` = no fine label), the fine label map
+            (``"<species>|<cluster>"`` -> id; the pinned one on val/test) and join statistics.
+
+        Raises
+        ------
+        ValueError
+            If ``fine_label_path`` is set but the data has no join column.
+        """
+        import polars as pl
+
+        cfg = self.cfg
+        lab = pl.read_parquet(cfg.fine_label_path).select(
+            pl.col("key").cast(pl.Utf8),
+            pl.col("species").cast(pl.Utf8).alias("_mh_fl_species"),
+            (pl.col("species").cast(pl.Utf8) + "|" + pl.col("cluster").cast(pl.Utf8)).alias("_mh_fl_class"),
+        )
+        lab = lab.unique(subset="key", keep="first")
+        key_exprs = []
+        if cfg.pseudolabel_xc_feature in df.columns:
+            xc = pl.col(cfg.pseudolabel_xc_feature)
+            key_exprs.append(pl.when(xc.is_not_null()).then(pl.lit("xc:") + xc.cast(pl.Int64).cast(pl.Utf8)))
+        if cfg.pseudolabel_inat_feature in df.columns:
+            inat = pl.col(cfg.pseudolabel_inat_feature).cast(pl.Utf8)
+            stem = inat.str.replace(r"^audio/", "").str.replace(r"\.[A-Za-z0-9]+$", "")
+            key_exprs.append(pl.when(inat.is_not_null()).then(pl.lit("inat:") + stem))
+        pfeat = getattr(cfg, "fine_label_path_feature", None)
+        if pfeat and pfeat in df.columns:
+            pcol = pl.col(pfeat).cast(pl.Utf8)
+            key_exprs.append(pl.when(pcol.is_not_null()).then(pl.lit("path:") + pcol))
+        if not key_exprs:
+            raise ValueError("fine_label_path is set but the data has no join column")
+        if "mh_fine" in df.columns:
+            df = df.drop("mh_fine")
+        df = df.with_columns(pl.coalesce(key_exprs).alias("_mh_fl_key"))
+        df = df.join(lab, left_on="_mh_fl_key", right_on="key", how="left", maintain_order="left")
+        own = pl.col(cfg.species_feature).cast(pl.Utf8) == pl.col("_mh_fl_species")
+        df = df.with_columns(
+            pl.when(own & (pl.col("mh_species") >= 0))
+            .then(pl.col("_mh_fl_class"))
+            .otherwise(None)
+            .alias("_mh_fl_class")
+        )
+        fine_map = pinned or {v: i for i, v in enumerate(sorted(df["_mh_fl_class"].drop_nulls().unique().to_list()))}
+        df = df.with_columns(
+            pl.col("_mh_fl_class")
+            .replace_strict(fine_map, default=None, return_dtype=pl.Int32)
+            .fill_null(-1)
+            .alias("mh_fine")
+        ).drop(["_mh_fl_key", "_mh_fl_species", "_mh_fl_class"])
+        stats = {
+            "fine_label_file_rows": len(lab),
+            "fine_label_rows_joined": int((df["mh_fine"] >= 0).sum()),
+            "fine_label_classes": len(fine_map),
+        }
+        logger.warning("multihead_targets fine labels (%s): %s", cfg.fine_label_path, stats)
+        return df, fine_map, stats
 
 
 register_transform(MultiHeadTargetsConfig, MultiHeadTargets)

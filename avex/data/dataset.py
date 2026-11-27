@@ -761,12 +761,17 @@ class Collater:
         total = audios[0].size(-1)
         if total not in (half, 2 * half):
             return audios, None
-        st = self.__dict__.get("_ss")
+        # ss_store may be one path or a list of paths (e.g. a pseudolabelled pool and a human-labelled one);
+        # with a list each injected item draws its store uniformly at random.
+        _paths = list(self.ss_store) if isinstance(self.ss_store, (list, tuple)) else [self.ss_store]
+        _states = self.__dict__.setdefault("_ss_states", {})
+        _path = _paths[random.randrange(len(_paths))] if len(_paths) > 1 else _paths[0]
+        st = _states.get(_path)
         if st is None:
             import json as _json
             import os as _os
 
-            root = _os.path.expanduser(self.ss_store)
+            root = _os.path.expanduser(_path)
             names = _json.load(open(_os.path.join(root, "meta.json")))["species"]
             index = getattr(self, "ss_species_map", None) or {n: i for i, n in enumerate(names)}
             cols = np.array([index.get(n, -1) for n in names])
@@ -780,7 +785,7 @@ class Collater:
             frac = float(getattr(self, "ss_pool_frac", 1.0))
             if frac < 1.0:
                 keep = keep[keep < int(round(frac * len(probs)))]
-            st = self.__dict__["_ss"] = {
+            st = _states[_path] = {
                 "audio": np.load(_os.path.join(root, "audio.npy"), mmap_mode="r"),
                 "probs": probs,
                 "cols": cols,
@@ -797,6 +802,8 @@ class Collater:
         for i, wav in enumerate(audios):
             if random.random() >= self.ss_prob or len(st["keep"]) == 0:
                 continue
+            if len(_paths) > 1:  # other stores are opened on first use; fall back to this one until then
+                st = _states.get(_paths[random.randrange(len(_paths))], st)
             j = int(st["keep"][random.randrange(len(st["keep"]))])
             if total == half:
                 h = random.randrange(2)
@@ -1423,7 +1430,8 @@ def build_dataloaders(
     # Pseudolabelled soundscapes (TRAIN only): ss_store / ss_prob / ss_mode / ss_floor / ss_hard /
     # ss_min_conf / ss_snr_db (see Collater._inject_soundscapes).
     if audio_extra.get("ss_store") and multihead_meta:
-        collate_fn_train.ss_store = str(audio_extra["ss_store"])
+        _ss = audio_extra["ss_store"]
+        collate_fn_train.ss_store = [str(x) for x in _ss] if isinstance(_ss, (list, tuple)) else str(_ss)
         collate_fn_train.ss_prob = float(audio_extra.get("ss_prob", 0.25))
         collate_fn_train.ss_mode = str(audio_extra.get("ss_mode", "replace"))
         collate_fn_train.ss_floor = float(audio_extra.get("ss_floor", 0.1))

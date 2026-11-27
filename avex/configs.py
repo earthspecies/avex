@@ -276,7 +276,9 @@ class ModelSpec(BaseModel):
     )
 
     # EfficientNet variant configuration
-    efficientnet_variant: Literal["b0", "b1", "b3"] = Field("b0", description="EfficientNet variant to use (b0 or b1)")
+    efficientnet_variant: Literal["b0", "b1", "b3", "b4", "b5", "v2_s"] = Field(
+        "b0", description="EfficientNet variant to use (b0 or b1)"
+    )
 
     # BEATs-specific configuration
     # TODO: general approach for model-specific configs

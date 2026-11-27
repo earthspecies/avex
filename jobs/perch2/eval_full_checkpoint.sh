@@ -30,19 +30,29 @@ fi
 source jobs/perch2/alp_data_branch_env.sh
 
 if [ "${MODE:-birdset}" = birdset ]; then
-  export EVAL_PARTS=${EVAL_PARTS:-birdset,pow,dart,otters}
+  # sbatch --export splits on commas: pass several parts as EVAL_PARTS=birdset+pow+dart
+  EVAL_PARTS=${EVAL_PARTS:-birdset,pow,dart,otters}
+  export EVAL_PARTS=${EVAL_PARTS//+/,}
   srun uv run --no-sync python scripts/perch2/eval_fastmode.py "$RUN" "$CKPT"
 else
   CFG=${CFG:-configs/evaluation_configs/suite_retrieval_perch2_recreation.yml}
   NAME=${NAME:-suite_retrieval_perch2_recreation}
-  for pair in beans:benchmark_beans_gcs birdset:benchmark_birdset_retrieval repertoire:benchmark_id_repertoire_48khz individual_id:individual_id_gcs; do
+  # BENCH=repertoire+individual_id restricts the list; NUM_WORKERS=0 avoids DataLoader worker processes, which die
+  # whenever another job of the same user ends on the node (shared-memory wipe) - slower but it finishes.
+  ALL="beans:benchmark_beans_gcs birdset:benchmark_birdset_retrieval repertoire:benchmark_id_repertoire_48khz individual_id:individual_id_gcs"
+  for pair in $ALL; do
+    case "+${BENCH:-beans+birdset+repertoire+individual_id}+" in *"+${pair%%:*}+"*) ;; *) continue ;; esac
     TAG=${pair%%:*}; DS=configs/data_configs/${pair##*:}.yml
     echo "FULLEVAL retrieval $TAG start=$(date +%s)"
-    srun uv run --no-sync avex evaluate --config "$CFG" \
-        --patch "dataset_config=${DS}" \
-        --patch "save_dir=evaluation_results/${NAME}_${TAG}" \
-        --patch "results_csv_path=evaluation_results/${NAME}_${TAG}/results.csv" \
-        --patch "num_workers=8" || echo "FULLEVAL retrieval $TAG FAILED"
+    # Retry: a job of the same user ending on the node wipes /dev/shm and kills freshly started workers.
+    for attempt in 1 2 3; do
+      srun uv run --no-sync avex evaluate --config "$CFG" \
+          --patch "dataset_config=${DS}" \
+          --patch "save_dir=evaluation_results/${NAME}_${TAG}" \
+          --patch "results_csv_path=evaluation_results/${NAME}_${TAG}/results.csv" \
+          --patch "num_workers=${NUM_WORKERS:-8}" && break
+      echo "FULLEVAL retrieval $TAG FAILED (attempt $attempt)"; sleep 20
+    done
   done
 fi
 echo "FULLEVAL done=$(date +%s)"

@@ -85,6 +85,9 @@ def get_model(model_config: ModelSpec, num_classes: int) -> ModelBase:
             dropout=mh.get("dropout", 0.0),
             compile_backbone=mh.get("compile_backbone", False),
             specaug=mh.get("specaug"),
+            contrast_dim=int((mh.get("cola") or {}).get("proj_dim", 0) or 0),
+            # Optional masked log-mel reconstruction decoder (multihead.recon; off unless that block is given).
+            recon=mh.get("recon") or None,
             species_bias_init=(
                 -math.log(max(2, (mh.get("head_sizes") or {}).get("species", 2)))
                 if mh.get("species_loss") == "bce"

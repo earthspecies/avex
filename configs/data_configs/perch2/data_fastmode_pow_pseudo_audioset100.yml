@@ -1,0 +1,119 @@
+# FAST-FEEDBACK environment (POW species): same sources as the full multi-head corpus but
+#   * only the species present in BirdSet POW (configs/data_configs/perch2/fastmode_pow_species.json,
+#     written by scripts/perch2/fastmode_prepare.py),
+#   * at most 500 training recordings per species (across sources, seed 42),
+#   * no AudioSet.
+# Validation = the sources' held-out splits restricted to the same species (no cap).
+# PSEUDOLABEL variant: BirdCODE detections steer crops and label each crop.
+
+# AUDIOSET variant: a small class-balanced AudioSet subset (30 clips/class) is added to TRAIN only,
+# as unlabelled-for-species background that mixup blends into species clips.
+train_datasets:
+  - dataset_name: audioset
+    version: "0.2.0"
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: parse_json_list
+        feature: labels
+      # Class-balanced subset: ~500 clips per AudioSet class -> 159,705 of 1,738,657 clips
+      # (median 543/class; Music 56,904 and Speech 41,566 remain via co-occurrence).
+      # Sizes for other caps: 100 -> 38k, 200 -> 73k, 300 -> 104k, 1000 -> 270k, 2000 -> 413k.
+      - type: cap_per_class
+        feature: labels
+        max_per_class: 100
+      - type: select_columns
+        columns: [32khz_path, labels]
+
+  - dataset_name: xeno-canto
+    version: "0.2.0"
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, behavior, lifeStage, xc_id, relative_path, background_species_gbif]
+
+  - dataset_name: inaturalist
+    version: "0.2.0"
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, originals_path]
+
+  - dataset_name: animal-sound-archive
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, soundType, lifeStage, originals_path]
+
+  # Observation.org (permissively licensed subset, ~7.4k recordings / ~440 species). The dataset
+  # class is vendored in avex/data/observation_org_dataset.py until alp-data ships it.
+  - dataset_name: observation_org
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, relative_path]
+
+val_datasets:
+  - dataset_name: xeno-canto
+    version: "0.2.0"
+    split: validation
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, behavior, lifeStage, relative_path]
+
+  - dataset_name: inaturalist
+    version: "0.2.0"
+    split: val
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, originals_path]
+
+  - dataset_name: animal-sound-archive
+    split: validation
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, soundType, lifeStage, originals_path]
+
+  # Observation.org (permissively licensed subset, ~7.4k recordings / ~440 species). The dataset
+  # class is vendored in avex/data/observation_org_dataset.py until alp-data ships it.
+  - dataset_name: observation_org
+    split: val
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, relative_path]
+
+concatenate_train: true
+concatenate_val: true
+concatenate_method: soft
+
+transformations:
+  - type: multihead_targets
+    require_features: [32khz_path]   # rows without a 32 kHz file fall back to undecodable mp3/m4a originals
+    species_feature: canonical_name
+    species_allowlist_path: configs/data_configs/perch2/fastmode_pow_species.json
+    max_per_species: 500
+    audioset_feature: labels
+    allowlist_keep_unlabelled: true
+    calltype_features: [behavior, soundType]
+    lifestage_features: [lifeStage]
+    source_feature: 32khz_path
+    source_exclude_if_present: labels
+    pseudolabel_path: /home/david_earthspecies_org/esp-data-dev/perch2/birdcode_pseudolabels/birdcode_thr040/*.parquet
+    pseudolabel_min_score: 0.4
