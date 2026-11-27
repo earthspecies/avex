@@ -10,7 +10,14 @@ from typing import List, Optional, Union
 
 import torch
 import torch.utils.checkpoint
-from torchvision.models import EfficientNet_B0_Weights, EfficientNet_B1_Weights, efficientnet_b0, efficientnet_b1
+from torchvision.models import (
+    EfficientNet_B0_Weights,
+    EfficientNet_B1_Weights,
+    EfficientNet_B3_Weights,
+    efficientnet_b0,
+    efficientnet_b1,
+    efficientnet_b3,
+)
 
 from avex.configs import AudioConfig
 from avex.models.base_model import ModelBase
@@ -64,6 +71,9 @@ class Model(ModelBase):
         elif efficientnet_variant == "b1":
             weights = EfficientNet_B1_Weights.IMAGENET1K_V1 if pretrained else None
             self.model = efficientnet_b1(weights=weights)
+        elif efficientnet_variant == "b3":
+            weights = EfficientNet_B3_Weights.IMAGENET1K_V1 if pretrained else None
+            self.model = efficientnet_b3(weights=weights)
         else:
             raise ValueError(f"Unsupported EfficientNet variant: {efficientnet_variant}")
 

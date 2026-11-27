@@ -52,6 +52,11 @@ def main(config_path: Path, patches: tuple[str, ...] | None = None) -> None:
         Path to the config file
     patches : tuple[str, ...] | None
         Tuple of config patches in format 'key=value'.
+
+    Raises
+    ------
+    ValueError
+        If ``label_type='multihead'`` is used without a ``multihead_targets`` data transform.
     """
 
     if patches is None:
@@ -99,6 +104,28 @@ def main(config_path: Path, patches: tuple[str, ...] | None = None) -> None:
         # Pydantic models are immutable by default – use copy(update=...)
         config.model_spec = config.model_spec.model_copy(update={"pretraining_mode": True})
 
+    # Perch-2.0-style multi-head training: head sizes and the number of source recordings
+    # come from the data (multihead_targets transform) and are recorded in the saved config.
+    multihead_meta = train_dl.dataset.metadata.get("multihead")
+    if config.label_type == "multihead":
+        if not multihead_meta:
+            raise ValueError("label_type='multihead' requires a `multihead_targets` transform in the data config")
+        extra = dict(config.model_spec.extra_config or {})
+        mh_cfg = dict(extra.get("multihead") or {})
+        mh_cfg["head_sizes"] = dict(multihead_meta["head_sizes"])
+        if mh_cfg.get("source_head", True):
+            mh_cfg["num_sources"] = int(multihead_meta["num_sources"])
+        else:
+            mh_cfg["num_sources"] = 0
+        extra["multihead"] = mh_cfg
+        config.model_spec = config.model_spec.model_copy(update={"extra_config": extra})
+        logger.info(
+            "Multi-head targets: head_sizes=%s num_sources=%d labelled rows=%s",
+            mh_cfg["head_sizes"],
+            mh_cfg["num_sources"],
+            multihead_meta.get("stats"),
+        )
+
     # Build the model using the legacy get_model factory for backwards compatibility
     config.model_spec.device = str(device)
     model = get_model(
@@ -106,6 +133,35 @@ def main(config_path: Path, patches: tuple[str, ...] | None = None) -> None:
         num_classes=num_labels,
     ).to(device)
     logger.info("Model → %s parameters", sum(p.numel() for p in model.parameters()))
+
+    # Optional weights-only initialisation (e.g. phase 2 of multi-head training starts from the
+    # phase-1 checkpoint with a fresh optimizer/schedule, unlike resume_from_checkpoint).
+    init_ckpt = ((config.model_spec.extra_config or {}).get("multihead") or {}).get("init_checkpoint")
+    if init_ckpt:
+        from avex.utils import universal_torch_load
+
+        state = universal_torch_load(init_ckpt, map_location="cpu")
+        if isinstance(state, dict) and "model_state_dict" in state:
+            state = state["model_state_dict"]
+        state = {k.removeprefix("module."): v for k, v in state.items()}
+        # Heads whose size differs (e.g. a 384-species checkpoint initialising a 48-species run)
+        # keep their fresh initialisation.
+        own = model.state_dict()
+        mismatched = [k for k, v in state.items() if k in own and own[k].shape != v.shape]
+        if mismatched:
+            logger.warning(
+                "init_checkpoint: %d tensors with a different shape are not loaded: %s", len(mismatched), mismatched[:8]
+            )
+            state = {k: v for k, v in state.items() if k not in mismatched}
+        result = model.load_state_dict(state, strict=False)
+        logger.info(
+            "Initialised weights from %s (missing=%d unexpected=%d)",
+            init_ckpt,
+            len(result.missing_keys),
+            len(result.unexpected_keys),
+        )
+        if result.missing_keys:
+            logger.warning("Missing keys (first 8): %s", result.missing_keys[:8])
 
     # --------------------------------------------------------------
     # Optional 1st-stage backbone freeze for two-stage fine-tuning
@@ -139,12 +195,19 @@ def main(config_path: Path, patches: tuple[str, ...] | None = None) -> None:
         logger.info(f"Saved label_map with {len(label_map)} classes to {output_dir / 'label_map.json'}")
     else:
         logger.warning("No label_map found in dataset metadata")
+    if multihead_meta:
+        with (output_dir / "multihead_label_maps.json").open("w") as f:
+            json.dump(multihead_meta["label_maps"], f, indent=2)
 
     # Create experiment logger
     exp_logger = ExperimentLogger.from_config(config)
 
     # Create optimizer
-    optim = get_optimizer(model.parameters(), config.training_params)
+    optim = get_optimizer(
+        model.parameters(),
+        config.training_params,
+        fused=bool(((config.model_spec.extra_config or {}).get("multihead") or {}).get("fused_adam", False)),
+    )
 
     # Create scheduler
     total_steps = len(train_dl) * config.training_params.train_epochs

@@ -278,7 +278,12 @@ class StrategyFactory:
     """Factory for creating training strategies."""
 
     @staticmethod
-    def create_strategy(mode: str, criterion: nn.Module, device: torch.device) -> TrainingStrategy:
+    def create_strategy(
+        mode: str,
+        criterion: nn.Module,
+        device: torch.device,
+        extra_config: Dict[str, Any] | None = None,
+    ) -> TrainingStrategy:
         """Create appropriate training strategy based on mode.
 
         Returns
@@ -297,5 +302,10 @@ class StrategyFactory:
             return CLIPStrategy(criterion, device)
         elif mode == "eat_ssl":
             return EATSSLStrategy(criterion, device)
+        elif mode == "multihead":
+            from avex.training.multihead_strategy import MultiHeadSettings, MultiHeadStrategy
+
+            settings = MultiHeadSettings.from_dict((extra_config or {}).get("multihead"))
+            return MultiHeadStrategy(criterion, device, settings)
         else:
             raise ValueError(f"Unknown training mode: {mode}")

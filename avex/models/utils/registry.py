@@ -111,6 +111,7 @@ def _discover_model_classes() -> Dict[str, Type[ModelBase]]:
     # This handles special cases where model name doesn't match module/class name
     MODEL_NAME_MAPPING: Dict[str, list[str]] = {
         "avex.models.beats_model": ["beats"],
+        "avex.models.beats_qformer": ["beats_qformer"],
         "avex.models.atst_frame.atst_encoder": ["atst"],
         "avex.models.resnet": ["resnet18", "resnet50", "resnet152"],
         "avex.models.aves_model": ["aves_bio"],

@@ -10,6 +10,7 @@ Deprecated:
 """
 
 import logging
+import math
 
 from avex.configs import ModelSpec
 from avex.models.aves_model import Model as AVESModel
@@ -67,6 +68,28 @@ def get_model(model_config: ModelSpec, num_classes: int) -> ModelBase:
             device=model_config.device,
             audio_config=model_config.audio_config,
             efficientnet_variant=getattr(model_config, "efficientnet_variant", "b0"),
+        )
+    elif model_name == "efficientnet_multihead":
+        from avex.models.efficientnet_multihead import Model as MultiHeadEfficientNet
+
+        mh = (model_config.extra_config or {}).get("multihead", {})
+        return MultiHeadEfficientNet(
+            pretrained=model_config.pretrained,
+            device=model_config.device,
+            audio_config=model_config.audio_config,
+            efficientnet_variant=getattr(model_config, "efficientnet_variant", "b3"),
+            head_sizes=mh.get("head_sizes"),
+            num_sources=mh.get("num_sources", 0),
+            num_prototypes=mh.get("num_prototypes", 4),
+            source_rank=mh.get("source_rank", 512),
+            dropout=mh.get("dropout", 0.0),
+            compile_backbone=mh.get("compile_backbone", False),
+            specaug=mh.get("specaug"),
+            species_bias_init=(
+                -math.log(max(2, (mh.get("head_sizes") or {}).get("species", 2)))
+                if mh.get("species_loss") == "bce"
+                else None
+            ),
         )
     elif model_name == "aves_bio":
         return AVESModel(

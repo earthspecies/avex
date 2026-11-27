@@ -223,6 +223,40 @@ class EATHFModel(ModelBase):
         # -------------------------------------------------------------- #
         # MLP layers will be discovered in _discover_embedding_layers override
 
+    def _real_token_mask(
+        self, padding_mask: Optional[torch.Tensor], num_tokens: int, device: torch.device
+    ) -> torch.Tensor:
+        """Boolean (B, num_tokens) mask, True for tokens covering real (unpadded) audio.
+
+        Maps the waveform padding mask (True = padded) to EAT's patch tokens:
+        real samples -> real mel frames (via hop) -> real time-patches (16 frames
+        each). Token 0 is the CLS/utterance token (always kept). Patch tokens are
+        laid out mel-major (index = mel_patch * n_time_patch + time_patch), matching
+        the timm/data2vec conv-patch flatten. Falls back to all-True if no mask.
+
+        Returns
+        -------
+        torch.Tensor
+            Boolean mask of shape (B, num_tokens).
+        """
+        if padding_mask is None:
+            return torch.ones(1, num_tokens, dtype=torch.bool, device=device)
+        pm = padding_mask.to(device)
+        batch = pm.shape[0]
+        real_samples = (~pm.bool()).sum(dim=1)  # (B,) unpadded waveform samples
+        hop = max(int(getattr(self.audio_processor, "hop_length", 160)), 1)
+        target_frames = int(getattr(self.audio_processor, "target_length", 1024))
+        patch = 16
+        n_patch = num_tokens - 1  # exclude CLS
+        n_time = target_frames // patch  # 64
+        real_frames = torch.clamp(real_samples // hop, max=target_frames)
+        real_tp = torch.clamp(torch.ceil(real_frames.float() / patch).long(), min=1, max=n_time)  # (B,)
+        time_of_patch = (torch.arange(n_patch, device=device) % n_time).unsqueeze(0)  # (1, n_patch)
+        keep_patch = time_of_patch < real_tp.unsqueeze(1)  # (B, n_patch)
+        mask = torch.ones(batch, num_tokens, dtype=torch.bool, device=device)
+        mask[:, 1:] = keep_patch
+        return mask
+
     def remap_checkpoint_state_dict(self, state_dict: dict[str, Any]) -> dict[str, Any]:
         """Map a fairseq/data2vec-multi EAT checkpoint onto this wrapper's keys.
 
@@ -366,6 +400,7 @@ class EATHFModel(ModelBase):
             # Process input
             if isinstance(x, dict):
                 wav = x["raw_wav"]
+                padding_mask = x.get("padding_mask", padding_mask)
                 expected_batch_size = wav.shape[0]
             else:
                 wav = x
@@ -421,6 +456,10 @@ class EATHFModel(ModelBase):
                     elif embeddings[i].dim() == 3:
                         if aggregation == "mean":
                             embeddings[i] = torch.mean(embeddings[i], dim=1)
+                        elif aggregation == "masked_mean":
+                            tok_mask = self._real_token_mask(padding_mask, embeddings[i].shape[1], embeddings[i].device)
+                            m = tok_mask.unsqueeze(-1).to(embeddings[i].dtype)
+                            embeddings[i] = (embeddings[i] * m).sum(dim=1) / m.sum(dim=1).clamp(min=1.0)
                         elif aggregation == "max":
                             embeddings[i] = torch.max(embeddings[i], dim=1)[0]  # max returns (values, indices)
                         elif aggregation == "cls_token":

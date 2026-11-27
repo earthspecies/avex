@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from typing import Any, Dict, Optional
 
 import torch
@@ -252,7 +253,16 @@ class Trainer:
                     )
                 )
 
+            # Where does a step's time go? ``wait`` = blocked on the data loader, ``work`` =
+            # everything else (transfer, forward, backward, optimiser; loss.item() syncs the GPU).
+            import time as _time
+
+            _t_prev = _time.perf_counter()
+            _wait = _work = 0.0
+            _n_timed = 0
             for i, batch in iterator:
+                _t_got = _time.perf_counter()
+                _wait += _t_got - _t_prev
                 if train:
                     self.global_updates += 1
                     # Update EAT SSL teacher *before* forward pass
@@ -265,7 +275,7 @@ class Trainer:
                     logger.info(
                         f"[DEBUG] First batch fetched successfully, "
                         f"batch_size="
-                        f"{batch['raw_wav'].size(0) if 'raw_wav' in batch else 'N/A'}"
+                        f"{len(batch['raw_wav']) if 'raw_wav' in batch else 'N/A'}"
                     )
 
                 # Forward pass using strategy
@@ -283,9 +293,25 @@ class Trainer:
                     # Backward pass and optimization
                     self._backward_step(result.loss)
 
+                _t_prev = _time.perf_counter()
+                _work += _t_prev - _t_got
+                _n_timed += 1
+
                 # Periodic logging
                 if (i + 1) % self.config.training_params.log_steps == 0 or (i + 1) == len(loader):
                     self._log_batch_progress(i + 1, len(loader))
+                    if is_main and _n_timed:
+                        logger.info(
+                            "[TIMING] %s step %d: data wait %.0f ms/step (%.0f%%), compute %.0f ms/step",
+                            "train" if train else "eval",
+                            i + 1,
+                            1e3 * _wait / _n_timed,
+                            100 * _wait / max(_wait + _work, 1e-9),
+                            1e3 * _work / _n_timed,
+                        )
+                        _wait = _work = 0.0
+                        _n_timed = 0
+                    _t_prev = _time.perf_counter()
 
         # Get final epoch metrics
         return self.metrics_tracker.get_epoch_metrics()
@@ -299,7 +325,11 @@ class Trainer:
             The result of the forward pass including loss and metrics.
         """
         # Move batch to device
-        batch = {k: v.to(self.device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
+        from avex.data.dataset import batch_to_torch
+
+        # Moves tensors to the device; also restores NumpyTransport batches (int16 audio -> float
+        # on the device).
+        batch = batch_to_torch(batch, self.device)
 
         # Debug: Log before forward pass
         if is_main_process() and hasattr(self, "_debug_first_forward") and not self._debug_first_forward:
@@ -477,6 +507,15 @@ class Trainer:
             best_val_acc=self.best_val_acc,
             is_final=True,
         )
+        # Weight-EMA copy kept by the multi-head strategy (mean teacher): saved next to the final model.
+        ema = getattr(self.strategy, "_teacher", None)
+        cm = self.checkpoint_manager
+        log_dir = getattr(getattr(cm, "experiment_logger", None), "log_dir", None) or getattr(cm, "model_dir", None)
+        if ema is not None and log_dir is not None and is_main_process():
+            try:
+                torch.save({"model_state_dict": ema.state_dict()}, os.path.join(str(log_dir), "final_model_ema.pt"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("could not save EMA weights: %s", exc)
 
         # Save label_map at the end of training
         self._save_label_map()

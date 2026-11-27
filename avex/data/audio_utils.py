@@ -92,6 +92,25 @@ class AudioProcessor:
         self.window_selection = cfg.window_selection
         self.center = cfg.center
 
+        # Perch 2.0 front-end (arXiv 2508.04665, App. A.2): magnitude STFT scaled by
+        # 1/sum(window), HTK mel filterbank over [f_min, f_max], log with a floor, x0.1.
+        if self.representation == "perch_log_mel":
+            extra = cfg.extra_config or {}
+            self.perch_f_min = float(extra.get("f_min", 60.0))
+            self.perch_f_max = float(extra.get("f_max", self.sr / 2))
+            self.perch_log_floor = float(extra.get("log_floor", 1e-5))
+            self.perch_log_scale = float(extra.get("log_scale", 0.1))
+            self.perch_fbank = torchaudio.functional.melscale_fbanks(
+                n_freqs=self.n_fft // 2 + 1,
+                f_min=self.perch_f_min,
+                f_max=self.perch_f_max,
+                n_mels=self.n_mels,
+                sample_rate=self.sr,
+                norm=None,
+                mel_scale="htk",
+            )  # (n_freqs, n_mels)
+            self.perch_window = self._get_window()
+
         # Pre‑compute mel filter bank if required
         if self.representation == "mel_spectrogram":
             self.mel_basis = torchaudio.transforms.MelScale(
@@ -130,6 +149,9 @@ class AudioProcessor:
         if self.representation == "raw":
             return waveform
 
+        if self.representation == "perch_log_mel":
+            return self._perch_log_mel(waveform)
+
         # Move mel basis to same device as input if needed
         if self.representation == "mel_spectrogram":
             self.mel_basis = self.mel_basis.to(waveform.device)
@@ -157,6 +179,35 @@ class AudioProcessor:
     # ------------------------------------------------------------------ #
     #  Helpers
     # ------------------------------------------------------------------ #
+    def _perch_log_mel(self, waveform: Tensor) -> Tensor:
+        """Perch 2.0 log-mel: (B, T) float waveform -> (B, n_mels, T // hop) in float32.
+
+        Frames are uncentered; the waveform is right-padded by ``n_fft - hop`` so a clip of
+        ``T`` samples gives exactly ``T // hop`` frames (5 s at 32 kHz, hop 320 -> 500).
+
+        Returns
+        -------
+        Tensor
+            Log-mel spectrogram, shape (B, n_mels, frames).
+        """
+        if self.perch_fbank.device != waveform.device:
+            self.perch_fbank = self.perch_fbank.to(waveform.device)
+            self.perch_window = self.perch_window.to(waveform.device)
+        with torch.autocast(device_type=waveform.device.type, enabled=False):
+            wav = F.pad(waveform.float(), (0, self.n_fft - self.hop_length))
+            stft = torch.stft(
+                wav,
+                n_fft=self.n_fft,
+                hop_length=self.hop_length,
+                win_length=self.win_length,
+                window=self.perch_window,
+                center=False,
+                return_complex=True,
+            )
+            mag = stft.abs() / self.perch_window.sum()
+            mel = torch.matmul(mag.transpose(1, 2), self.perch_fbank).transpose(1, 2)
+            return torch.log(mel.clamp(min=self.perch_log_floor)) * self.perch_log_scale
+
     def _get_window(self) -> Tensor:
         if self.window_type == "hann":
             return torch.hann_window(self.win_length)

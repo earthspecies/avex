@@ -1,0 +1,100 @@
+model_spec:
+  name: efficientnet_multihead
+  pretrained: true
+  device: cuda
+  efficientnet_variant: b3
+  audio_config:
+    sample_rate: 32000
+    n_fft: 1024
+    hop_length: 320
+    win_length: 640
+    window: hann
+    n_mels: 128
+    representation: perch_log_mel
+    normalize: false
+    center: false
+    target_length_seconds: 5
+    window_selection: random
+    extra_config:
+      f_min: 60.0
+      f_max: 16000.0
+      train_target_length_choices:
+        - 5
+        - 10
+      scale_batch_with_length: true
+      numpy_transport: true
+      batch_transport: file
+      train_repeats: 10
+      mp_start_method: forkserver
+      val_num_workers: 4
+      fetch_threads: 16
+      fast_gcs_reader: true
+      read_segment_seconds: 10
+      read_segment_method: lean_range
+      pseudo_crop_prob: 0.75
+      pseudo_min_overlap: 0.1
+      pseudo_max_extra: 4
+      scene_prob: 0.5
+      scene_snr_db:
+        - -5
+        - 20
+  extra_config:
+    multihead:
+      species_loss: bce
+      num_prototypes: 4
+      source_rank: 512
+      source_head: true
+      compile_backbone: true
+      fused_adam: true
+      checkpoint_freq: 1
+      dropout: 0.49
+      loss_weights:
+        species: 1.0
+        proto: 1.0
+        ortho: 1.0
+        source: 0.11
+        distill: 0.0
+        audioset: 1.0
+        calltype: 0.5
+        lifestage: 0.5
+      mixup:
+        n: 2
+        alpha: 91.3
+        beta: 100.0
+        omega: 1.0
+      mix_rules:
+        species: any
+        proto: any
+        audioset: any
+        source: any
+        calltype: all
+        lifestage: all
+dataset_config: configs/data_configs/perch2/data_fastmode_pow_pseudo.yml
+output_dir: ./runs/perch2/fast/sc_p50_snrwide
+run_name: fast_sc_p50_snrwide
+label_type: multihead
+loss_function: cross_entropy
+metrics:
+  - accuracy
+preprocessing: null
+sr: 32000
+debug_mode: false
+logging: none
+resume_from_checkpoint: null
+training_params:
+  train_epochs: 3
+  lr: 0.000641
+  batch_size: 256
+  optimizer: adam
+  weight_decay: 0.0
+  amp: true
+  amp_dtype: bf16
+  log_steps: 50
+scheduler:
+  name: cosine
+  warmup_steps: 300
+  min_lr: 1e-6
+augmentations: []
+seed: 42
+num_workers: 6
+wandb_project: avex

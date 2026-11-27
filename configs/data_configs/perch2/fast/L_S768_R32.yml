@@ -1,0 +1,120 @@
+train_datasets:
+  - dataset_name: xeno-canto
+    version: 0.2.0
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - behavior
+          - lifeStage
+          - xc_id
+          - relative_path
+          - background_species_gbif
+  - dataset_name: inaturalist
+    version: 0.2.0
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - lifeStage
+          - originals_path
+  - dataset_name: animal-sound-archive
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - soundType
+          - lifeStage
+          - originals_path
+  - dataset_name: observation_org
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - lifeStage
+          - relative_path
+val_datasets:
+  - dataset_name: xeno-canto
+    version: 0.2.0
+    split: validation
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - behavior
+          - lifeStage
+          - relative_path
+  - dataset_name: inaturalist
+    version: 0.2.0
+    split: val
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - lifeStage
+          - originals_path
+  - dataset_name: animal-sound-archive
+    split: validation
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - soundType
+          - lifeStage
+          - originals_path
+  - dataset_name: observation_org
+    split: val
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns:
+          - 32khz_path
+          - canonical_name
+          - lifeStage
+          - relative_path
+concatenate_train: true
+concatenate_val: true
+concatenate_method: soft
+transformations:
+  - type: multihead_targets
+    require_features:
+      - 32khz_path
+    species_feature: canonical_name
+    species_allowlist_path: configs/data_configs/perch2/species_sets/birds768.json
+    max_per_species: 32
+    audioset_feature: null
+    calltype_features:
+      - behavior
+      - soundType
+    lifestage_features:
+      - lifeStage
+    source_feature: 32khz_path
+    source_exclude_if_present: null
+    pseudolabel_path: /home/david_earthspecies_org/esp-data-dev/perch2/birdcode_pseudolabels/birdcode_thr040/*.parquet
+    pseudolabel_min_score: 0.4

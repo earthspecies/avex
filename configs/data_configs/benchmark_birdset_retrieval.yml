@@ -1,0 +1,408 @@
+benchmark_name: bioacoustic_benchmark_birdset_retrieval
+evaluation_sets:
+  - name: birdset_pow
+    train:
+      dataset_name: birdset
+      split: POW-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    validation:
+      dataset_name: birdset
+      split: POW-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    test:
+      dataset_name: birdset
+      split: POW-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    metrics:
+      - clustering_ari
+      - clustering_nmi
+  - name: birdset_per
+    train:
+      dataset_name: birdset
+      split: PER-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    validation:
+      dataset_name: birdset
+      split: PER-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    test:
+      dataset_name: birdset
+      split: PER-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    metrics:
+      - clustering_ari
+      - clustering_nmi
+  - name: birdset_nes
+    train:
+      dataset_name: birdset
+      split: NES-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    validation:
+      dataset_name: birdset
+      split: NES-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    test:
+      dataset_name: birdset
+      split: NES-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    metrics:
+      - clustering_ari
+      - clustering_nmi
+  - name: birdset_nbp
+    train:
+      dataset_name: birdset
+      split: NBP-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    validation:
+      dataset_name: birdset
+      split: NBP-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    test:
+      dataset_name: birdset
+      split: NBP-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    metrics:
+      - clustering_ari
+      - clustering_nmi
+  - name: birdset_hsn
+    train:
+      dataset_name: birdset
+      split: HSN-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    validation:
+      dataset_name: birdset
+      split: HSN-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    test:
+      dataset_name: birdset
+      split: HSN-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    metrics:
+      - clustering_ari
+      - clustering_nmi
+  - name: birdset_uhh
+    train:
+      dataset_name: birdset
+      split: UHH-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    validation:
+      dataset_name: birdset
+      split: UHH-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    test:
+      dataset_name: birdset
+      split: UHH-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    metrics:
+      - clustering_ari
+      - clustering_nmi
+  - name: birdset_sne
+    train:
+      dataset_name: birdset
+      split: SNE-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    validation:
+      dataset_name: birdset
+      split: SNE-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    test:
+      dataset_name: birdset
+      split: SNE-test_5s
+      type: detection
+      label_column: label
+      audio_path_col: audio_path
+      multi_label: true
+      label_type: supervised
+      audio_max_length_seconds: 5
+      transformations:
+        - type: parse_json_list
+          feature: ebird_code_multilabel
+        - type: labels_from_features
+          features:
+            - ebird_code_multilabel
+          output_feature: label
+          override: true
+      sample_rate: 32000
+    metrics:
+      - clustering_ari
+      - clustering_nmi

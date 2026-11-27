@@ -180,7 +180,7 @@ class AudioConfig(BaseModel):
     win_length: Optional[int] = None
     window: Literal["hann", "hamming"] = "hann"
     n_mels: int = 128
-    representation: Literal["spectrogram", "mel_spectrogram", "raw"] = "mel_spectrogram"
+    representation: Literal["spectrogram", "mel_spectrogram", "perch_log_mel", "raw"] = "mel_spectrogram"
     normalize: bool = True
     target_length_seconds: Optional[int] = None
     window_selection: Literal["random", "center"] = "random"
@@ -276,7 +276,7 @@ class ModelSpec(BaseModel):
     )
 
     # EfficientNet variant configuration
-    efficientnet_variant: Literal["b0", "b1"] = Field("b0", description="EfficientNet variant to use (b0 or b1)")
+    efficientnet_variant: Literal["b0", "b1", "b3"] = Field("b0", description="EfficientNet variant to use (b0 or b1)")
 
     # BEATs-specific configuration
     # TODO: general approach for model-specific configs
@@ -803,11 +803,12 @@ class RunConfig(BaseCLIConfig, extra="forbid", validate_assignment=True):
     logging: Literal["mlflow", "wandb", "none"] = "mlflow"
     # TODO : make default uri localhost ?
     logging_uri: str = "http://127.0.0.1:5000/"
-    label_type: Literal["supervised", "text", "self_supervised"] = Field(
+    label_type: Literal["supervised", "text", "self_supervised", "multihead"] = Field(
         "supervised",
         description=(
             "How to use labels: 'supervised' for classification, "
-            "'text' for CLIP training, 'self_supervised' for self-supervised learning"
+            "'text' for CLIP training, 'self_supervised' for self-supervised learning, "
+            "'multihead' for Perch-2.0-style multi-head training (see avex/models/efficientnet_multihead.py)"
         ),
     )
 
@@ -1325,7 +1326,7 @@ class EvaluateConfig(BaseCLIConfig, extra="forbid"):
             ge=1,
             description=("Number of batches to process before writing during streaming."),
         )
-        probe_storage_aggregation: Literal["none", "mean", "max", "cls_token"] = Field(
+        probe_storage_aggregation: Literal["none", "mean", "masked_mean", "max", "cls_token"] = Field(
             "none",
             description=(
                 "Aggregation used when caching offline probe embeddings. 'none' "

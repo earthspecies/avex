@@ -120,11 +120,16 @@ class TrainerFactory:
             mode=training_mode,
             criterion=build_criterion(config.loss_function),
             device=device,
+            extra_config=config.model_spec.extra_config,
         )
 
         checkpoint_manager = CheckpointManager(
             model_dir=config.output_dir,
-            checkpoint_freq=getattr(config, "checkpoint_freq", 1),
+            # Multi-head checkpoints are large (source-prediction head + optimizer state), so
+            # their cadence is configurable under model_spec.extra_config.multihead.
+            checkpoint_freq=((config.model_spec.extra_config or {}).get("multihead") or {}).get(
+                "checkpoint_freq", getattr(config, "checkpoint_freq", 1)
+            ),
             experiment_logger=exp_logger,
             run_config=config,
         )
@@ -176,5 +181,7 @@ class TrainerFactory:
             return "clip"
         elif config.label_type == "self_supervised":
             return "eat_ssl"
+        elif config.label_type == "multihead":
+            return "multihead"
         else:
             return "supervised"

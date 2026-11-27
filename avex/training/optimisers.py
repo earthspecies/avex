@@ -20,6 +20,7 @@ from avex.configs import TrainingParams
 def get_optimizer(
     params: Iterable[torch.nn.parameter.Parameter],
     training_params: TrainingParams,
+    fused: bool = False,
 ) -> Optimizer:
     """Return a *ready‑to‑use* optimiser.
 
@@ -104,4 +105,8 @@ def get_optimizer(
     else:
         raise ValueError(f"Unsupported optimizer '{opt_name}'. Available: adamw, adam, adamw8bit.")
 
+    # Fused Adam/AdamW (one CUDA kernel per parameter group) is numerically equivalent and much
+    # faster when a few very large tensors dominate (e.g. a source-prediction head). Opt-in.
+    if fused and opt_name in ("adam", "adamw") and all(p.is_cuda for g in param_groups for p in g["params"]):
+        return optimiser_cls(param_groups, fused=True)
     return optimiser_cls(param_groups)

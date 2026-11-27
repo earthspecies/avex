@@ -1,0 +1,114 @@
+---
+# PSEUDOLABEL variant (BirdCODE detections guide crops and crop-level species labels).
+# SMOKE TEST of perch2_multihead_phase1.yml: tiny subsets, 2 epochs, distillation switched on.
+# Perch-2.0-style multi-head training, PHASE 1 (arXiv 2508.04665).
+# EfficientNet-B3, 32 kHz, Perch log-mel front-end (128 mels, 60 Hz-16 kHz, 20 ms window,
+# 10 ms hop, magnitude STFT, log floor 1e-5, x0.1).
+# Heads: species (linear) + prototype (4/class, stop-gradient) + source prediction (rank 512)
+#        + AudioSet + call type + life stage (the last three are our additions).
+# Paper-selected phase-1 values: lr 6.41e-4, dropout 0.49, source weight 0.11,
+#   mixup n=2 alpha=91.3 beta=100 omega=1, Adam, up to 300k steps.
+# NOT given in the paper (our choices): batch size, LR schedule/warmup, backbone init
+#   (ImageNet here), orthogonality weight, and the AudioSet / call-type / life-stage weights.
+# Clip length: each TRAIN batch is randomly 5 s or 10 s; a 10 s batch keeps half the examples
+#   so audio-seconds per batch stay constant. Validation always uses 5 s.
+model_spec:
+  name: efficientnet_multihead
+  pretrained: true
+  device: cuda
+  efficientnet_variant: b3
+  audio_config:
+    sample_rate: 32000
+    n_fft: 1024
+    hop_length: 320
+    win_length: 640
+    window: hann
+    n_mels: 128
+    representation: perch_log_mel
+    normalize: false
+    center: false
+    target_length_seconds: 5
+    window_selection: random
+    extra_config:
+      f_min: 60.0
+      f_max: 16000.0
+      train_target_length_choices: [5, 10]
+      scale_batch_with_length: true
+      # Loading is request-latency bound (~100 ms/file whatever its size): fetch each batch with a
+      # thread pool inside every worker, through a pooled-HTTPS GCS reader (bench: 7 -> 50+ clips/s
+      # per worker; GPU ceiling on one H100 is ~2.6 steps/s).
+      # Send batches from workers as NumPy (not /dev/shm tensors): another job of the same user
+      # ending on the node wipes /dev/shm and kills runs that share tensors through it.
+      numpy_transport: true
+      fetch_threads: 8
+      fast_gcs_reader: true
+      # Aggregate throughput is capped by the node's network (~170 clips/s of whole files however
+      # many parallel reads): read only a 10 s window per training recording with range requests.
+      read_segment_seconds: 10
+      read_segment_method: lean_range
+      # BirdCODE pseudolabels: 75% of crops are placed on a detection of the recording's species;
+      # every crop is labelled with the species detected inside it (up to 4 extra species).
+      pseudo_crop_prob: 0.75
+      pseudo_min_overlap: 0.1
+      pseudo_max_extra: 4
+  extra_config:
+    multihead:
+      num_prototypes: 4
+      source_rank: 512
+      source_head: true
+      dropout: 0.49
+      loss_weights:
+        species: 1.0
+        proto: 1.0
+        ortho: 1.0
+        source: 0.11
+        distill: 1.0   # non-zero only to exercise the phase-2 code path
+        audioset: 1.0
+        calltype: 0.5
+        lifestage: 0.5
+      mixup:
+        n: 2
+        alpha: 91.3
+        beta: 100.0
+        omega: 1.0
+      # Examples whose mix contains an unlabelled component:
+      #   any -> train on the labelled components; all -> mask the example for that head.
+      mix_rules:
+        species: any
+        proto: any
+        audioset: any
+        source: any
+        calltype: all
+        lifestage: all
+
+dataset_config: configs/data_configs/perch2/data_perch2_multihead_pseudo_smoke.yml
+output_dir: "./runs/perch2/multihead_smoke_pseudo"
+run_name: perch2_multihead_smoke_pseudo
+label_type: multihead
+loss_function: cross_entropy
+metrics: [accuracy]          # primary metric = species top-1 on labelled examples
+preprocessing: null
+sr: 32000
+debug_mode: false
+logging: none
+resume_from_checkpoint: null
+
+training_params:
+  train_epochs: 2
+  lr: 0.000641
+  batch_size: 32
+  optimizer: adam
+  weight_decay: 0.0
+  amp: true
+  amp_dtype: bf16
+  log_steps: 5
+
+scheduler:
+  name: cosine
+  warmup_steps: 20
+  min_lr: 1e-6
+
+augmentations: []            # mixup is done on GPU by the multi-head strategy
+seed: 42
+num_workers: 22
+wandb_project: avex

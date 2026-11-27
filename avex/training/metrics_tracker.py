@@ -102,8 +102,9 @@ class MetricsTracker:
             correct_a2t, correct_t2a = metrics_data
             self.total_correct_a2t += correct_a2t
             self.total_correct_t2a += correct_t2a
-        elif self.training_mode == "eat_ssl":
-            # EAT SSL mode: metrics_data is int (always 0)
+        elif self.training_mode in ("eat_ssl", "multihead"):
+            # EAT SSL mode: metrics_data is int (always 0).
+            # Multi-head mode: metrics_data is species top-1 * batch_size.
             self.total_correct += metrics_data
             # Handle component losses
             if additional_metrics:
@@ -214,6 +215,9 @@ class MetricsTracker:
         elif self.training_mode == "eat_ssl":
             # For EAT SSL, return 0 accuracy
             final_metrics = {self.primary_metric_name: 0.0}
+        elif self.training_mode == "multihead":
+            # Primary metric = species top-1; per-head losses/accuracies ride along.
+            final_metrics = {self.primary_metric_name: avg_acc, **self.get_component_metrics()}
         else:
             # For supervised learning, compute metrics from calculators
             final_metrics = {}

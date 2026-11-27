@@ -250,7 +250,7 @@ def run_experiment(
     # Aggregations that yield pooled (2D) embeddings directly reusable for
     # retrieval/clustering. Anything else (e.g. "none") is unpooled (3D) and
     # falls back to "mean" pooling for the clustering/retrieval caches.
-    _POOLED_AGGREGATIONS = ("mean", "max", "cls_token")
+    _POOLED_AGGREGATIONS = ("mean", "masked_mean", "max", "cls_token")
     _clustering_aggregation = aggregation_method if aggregation_method in _POOLED_AGGREGATIONS else "mean"
 
     # Log probe configuration details

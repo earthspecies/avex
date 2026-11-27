@@ -1,0 +1,50 @@
+---
+# Head-less multi-head EfficientNet-B3 (Perch front-end) for frozen-backbone evaluation in the avex suite.
+# Embedding = feature map averaged over time, flattened over (channels x 4 frequency bins) = 6144-d
+# (the training-time embedding also averages over frequency: 1536-d).
+model_spec:
+  name: efficientnet_multihead
+  pretrained: false
+  device: cuda
+  efficientnet_variant: b3
+  audio_config:
+    sample_rate: 32000
+    n_fft: 1024
+    hop_length: 320
+    win_length: 640
+    window: hann
+    n_mels: 128
+    representation: perch_log_mel
+    normalize: false
+    center: false
+    target_length_seconds: 5
+    window_selection: random
+    extra_config:
+      f_min: 60.0
+      f_max: 16000.0
+dataset_config: configs/data_configs/data_base.yml
+output_dir: ./runs/perch2/multihead_eval
+run_name: perch2_multihead_eval
+label_type: supervised
+preprocessing: null
+sr: 32000
+debug_mode: false
+logging: mlflow
+resume_from_checkpoint: null
+training_params:
+  train_epochs: 20
+  lr: 0.0001
+  batch_size: 64
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: true
+  amp_dtype: bf16
+scheduler:
+  name: cosine
+  warmup_steps: 500
+  min_lr: 1e-6
+loss_function: cross_entropy
+seed: 42
+num_workers: 10
+wandb_project: avex
+augmentations: []
