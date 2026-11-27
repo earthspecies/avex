@@ -619,6 +619,19 @@ def part_bzunseen() -> None:
                 else " | birds: too few"
             )
         )
+    # Fixed set for comparing MODELS: every held-out label the run did not train on, birds only (the distance
+    # groups above change membership from run to run, so they compare distances within a run, not runs).
+    idx = [i for g in groups.values() for i in g if lab_info[labels[i][0]].get("class") == "Aves"]
+    res["all_birds"] = {
+        "n": len(idx),
+        "n_species": len({labels[i][0] for i in idx}),
+        "all": matched_retrieval(emb[idx], [labels[i][0] for i in idx], np.random.default_rng(0)),
+    }
+    if "p_at_1" in res["all_birds"]["all"]:
+        a = res["all_birds"]["all"]
+        print(
+            f"  bz  all_birds   n={len(idx)} species={res['all_birds']['n_species']} ROC-AUC={a['retrieval_roc_auc']:.4f} P@1={a['p_at_1']:.4f}"
+        )
     results["bz_unseen"] = res
 
 

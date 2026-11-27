@@ -303,3 +303,17 @@ scale-up A = 384 x 128 at 4x steps (+as, +mt, +ss+mt, +as+fine, all, seed), scal
   Recording-ID weight 1.0: 0.756 at 48 sp, 0.777 vs 0.737/0.747 at 96 sp (largest single gain). AudioSet: 0.745/0.744 at 48, 0.758 at 96.
   Mean teacher / pseudolabels: flat to slightly negative (0.726-0.735 at 96). Fine head: flat. Depth at 48 sp: cap 50 0.733 vs cap 1000 0.707.
   Frog set is near chance for every model (0.53-0.60): uninformative so far.
+
+## 05:30 UTC (27 Nov): unseen taxa (BEANS-Zero) by taxonomic distance; branch pushed (929b2dd)
+
+- Full-scale recipe run restarted on unseen-safe data (job 109147; train_unseen + 291-species denylist; 14,748 species).
+  21 BEANS-Zero labels still leak (GBIF synonyms, Animal Sound Archive) -> excluded per run by the evaluation;
+  future runs: species_sets/beans_zero_unseen_all.json (407 names).
+- bzunseen part: matched 10 classes x 5 clips retrieval, grouped per run into new_species / new_genus / new_family.
+  Group sizes move with scale as intended (48 sp: 10 / 37 / 290 species; 1536 sp: 137 / 94 / 104).
+  Within a run, new_species > new_genus (384x4: 0.840 vs 0.791; 192x500: 0.846 vs 0.791); new_family is NOT lower than new_genus
+  (0.826; birds only 0.798) - at small scale it contains every non-bird, so it is an easier, coarser task. Distance levels are
+  only comparable within birds and within a run.
+  Recipe parts at 96x500 (new_genus / new_family ROC-AUC; baseline 0.754, 0.759 / 0.791, 0.808): source 1.0 0.785 / 0.837;
+  AudioSet 0.759 / 0.830; ss+mt 0.748 / 0.802. Mean teacher at 48 sp lowers both (0.722 / 0.757 vs ~0.74 / 0.77).
+  Membership changes between runs -> added a fixed "all_birds" set for model-to-model comparison (needs a re-run of the back-fill).
