@@ -1,7 +1,8 @@
 """Shared PyTorch numerics profile helpers for regression fixtures.
 
-Official model output fingerprints and evaluate probe baselines are keyed by
-the installed PyTorch release band, not the Python interpreter version.
+Evaluate probe baselines are keyed by the installed PyTorch release band, not
+the Python interpreter version. (Official model outputs are compared with a
+tolerance instead; see ``official_model_outputs.py``.)
 """
 
 from __future__ import annotations
