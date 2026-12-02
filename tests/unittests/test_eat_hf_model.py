@@ -2,7 +2,9 @@ import numpy as np
 import pytest
 import torch
 
+from avex.configs import ProbeConfig
 from avex.models.eat_hf import Model as EATHFModel
+from avex.models.probes.utils import build_probe_from_config
 from tests.utils.test_utils import create_cleanup_hooks_fixture
 
 
@@ -91,3 +93,31 @@ class TestEATHFModel:
             atol=1e-5,
             err_msg="EAT embeddings do not match expected values",
         )
+
+    def test_backbone_with_linear_probe(self, eat_model: EATHFModel) -> None:
+        """Test attaching a simple linear probe head to the backbone."""
+        eat_model.eval()
+
+        # Attach a linear probe on top of the last layer
+        probe_cfg = ProbeConfig(
+            probe_type="linear",
+            target_layers=["last_layer"],
+            aggregation="mean",
+            freeze_backbone=True,
+            online_training=True,
+        )
+        probe = build_probe_from_config(
+            probe_config=probe_cfg,
+            base_model=eat_model,
+            num_classes=3,
+            device="cpu",
+        )
+        probe.eval()
+
+        dummy_input = torch.randn(2, 16000 * 5)
+        with torch.no_grad():
+            logits = probe(dummy_input)
+
+        assert logits is not None
+        assert torch.is_tensor(logits)
+        assert logits.shape == (2, 3)
