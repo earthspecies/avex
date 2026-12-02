@@ -530,6 +530,7 @@ def _load_checkpoint(model: object, checkpoint_path: str, device: str, keep_clas
 
     Raises:
         FileNotFoundError: If checkpoint file doesn't exist
+        RuntimeError: If none of the model parameters are found in the checkpoint
     """
     ckpt_path = anypath(checkpoint_path)
 
@@ -566,5 +567,19 @@ def _load_checkpoint(model: object, checkpoint_path: str, device: str, keep_clas
     matched = len(target_keys) - len(result.missing_keys)
     n_unexpected = len(result.unexpected_keys)
     logger.info(f"Checkpoint loaded: {matched}/{len(target_keys)} params matched, {n_unexpected} unexpected")
+    if len(target_keys) > 0 and matched == 0:
+        raise RuntimeError(
+            f"Checkpoint '{checkpoint_path}' does not match the model: 0/{len(target_keys)} parameters "
+            f"matched and {n_unexpected} checkpoint keys were unexpected, so no weights would be loaded. "
+            f"Model keys look like {list(target_keys)[:3]}, checkpoint keys look like {list(state_dict)[:3]}. "
+            "For fairseq EAT checkpoints use `fairseq_weights_path` or convert them with "
+            "scripts/convert_to_safetensors.py. If the remote checkpoint was re-published, a stale local "
+            "copy may be in use: set ESP_CACHE_VALIDATE_TTL_SECONDS=0 to refresh the cache."
+        )
+    if matched < len(target_keys) / 2:
+        logger.warning(
+            f"Only {matched}/{len(target_keys)} model parameters were found in checkpoint '{checkpoint_path}' "
+            f"({n_unexpected} unexpected keys); the remaining parameters keep their initial values."
+        )
     if result.missing_keys:
         logger.debug(f"Missing keys: {result.missing_keys[:10]}{'...' if len(result.missing_keys) > 10 else ''}")

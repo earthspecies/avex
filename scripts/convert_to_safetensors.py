@@ -48,6 +48,7 @@ from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 
 from avex.io import AnyPathT, PureCloudPath, anypath, exists, filesystem_from_path
+from avex.models.eat_hf import fairseq_eat_to_avex_state_dict, is_fairseq_eat_state_dict
 from avex.utils import universal_torch_load
 from avex.utils.safetensors_validation import (
     SafetensorsWeightsError,
@@ -535,6 +536,17 @@ def convert_checkpoint_to_safetensors(
     # Extract state dict
     state_dict_any = extract_state_dict(checkpoint)
     state_dict = _normalize_state_dict(state_dict_any)
+
+    # Fairseq EAT checkpoints use `blocks.*` / `modality_encoders.IMAGE.*` keys, which
+    # `load_model(..., checkpoint_path=...)` cannot map onto the avex EAT wrapper
+    # (`backbone.model.*`). Publish them in the wrapper layout, without the decoder.
+    if is_fairseq_eat_state_dict(state_dict):
+        n_before = len(state_dict)
+        state_dict = fairseq_eat_to_avex_state_dict(state_dict)
+        logger.info(
+            "Fairseq EAT checkpoint detected: renamed keys to 'backbone.model.*' and dropped %d decoder tensors",
+            n_before - len(state_dict),
+        )
 
     if not state_dict:
         raise ValueError("Checkpoint does not contain a valid state dictionary")

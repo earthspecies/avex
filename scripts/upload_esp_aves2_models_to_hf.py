@@ -761,7 +761,9 @@ def main() -> None:
     finally:
         if args.keep_tmp:
             logger.info("Keeping temp directory: %s", tmp_root)
-            tmp_root_obj.cleanup = lambda: None  # type: ignore[assignment]
+            # TemporaryDirectory also removes the folder from its finalizer at
+            # interpreter exit, so detach it; overriding cleanup() is not enough.
+            tmp_root_obj._finalizer.detach()  # noqa: SLF001
         else:
             tmp_root_obj.cleanup()
 

@@ -7,8 +7,8 @@ model_spec:
   name: eat_hf
   pretrained: false
   device: cuda
-  eat_norm_mean: -5.553
-  eat_norm_std: 4.606
+  eat_norm_mean: -7.343
+  eat_norm_std: 4.412120
   audio_config:
     sample_rate: 16000
     representation: raw

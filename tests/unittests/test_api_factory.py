@@ -479,3 +479,57 @@ class TestBuildModelFromSpec:
         from avex.models.utils import registry
 
         registry._MODEL_CLASSES.clear()
+
+
+class TestSpecParamAliases:
+    """ModelSpec fields are renamed to the constructor arguments of the wrapper."""
+
+    def test_eat_hf_spec_fields_are_renamed(self) -> None:
+        """eat_hf takes norm_mean/norm_std/model_name, not the ModelSpec field names."""
+        model_spec = ModelSpec(
+            name="eat_hf",
+            pretrained=False,
+            device="cpu",
+            eat_norm_mean=-7.343,
+            eat_norm_std=4.412,
+            model_id="some/eat-repo",
+        )
+        init_kwargs: dict[str, Any] = {}
+
+        _add_model_spec_params(init_kwargs, model_spec)
+
+        assert init_kwargs["norm_mean"] == -7.343
+        assert init_kwargs["norm_std"] == 4.412
+        assert init_kwargs["model_name"] == "some/eat-repo"
+        assert "eat_norm_mean" not in init_kwargs
+        assert "eat_norm_std" not in init_kwargs
+        assert "model_id" not in init_kwargs
+
+    def test_explicit_kwarg_wins_over_spec(self) -> None:
+        """A constructor argument passed by the caller is not overwritten by the spec."""
+        model_spec = ModelSpec(name="eat_hf", pretrained=False, device="cpu", eat_norm_mean=-7.343)
+        init_kwargs: dict[str, Any] = {"norm_mean": 0.0}
+
+        _add_model_spec_params(init_kwargs, model_spec)
+
+        assert init_kwargs["norm_mean"] == 0.0
+
+    def test_other_models_keep_spec_field_names(self) -> None:
+        """Aliases apply only to the model type that declares them."""
+        model_spec = ModelSpec(name="beats", pretrained=False, device="cpu", eat_norm_mean=-7.343)
+        init_kwargs: dict[str, Any] = {}
+
+        _add_model_spec_params(init_kwargs, model_spec)
+
+        assert init_kwargs["eat_norm_mean"] == -7.343
+        assert "norm_mean" not in init_kwargs
+
+    def test_eat_hf_constructor_accepts_the_aliased_names(self) -> None:
+        """Guard against the wrapper signature drifting away from the alias table."""
+        import inspect
+
+        from avex.models.eat_hf import EATHFModel
+        from avex.models.utils.factory import _SPEC_PARAM_ALIASES
+
+        params = set(inspect.signature(EATHFModel.__init__).parameters)
+        assert set(_SPEC_PARAM_ALIASES["eat_hf"].values()) <= params
