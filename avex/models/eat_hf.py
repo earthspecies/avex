@@ -40,7 +40,6 @@ from avex.utils.utils import universal_torch_load
 logger = logging.getLogger(__name__)
 
 _FAIRSEQ_IMAGE_PREFIX = "modality_encoders.IMAGE."
-_FAIRSEQ_DECODER_PREFIX = _FAIRSEQ_IMAGE_PREFIX + "decoder."
 
 
 def rename_fairseq_eat_key(key: str) -> str:
@@ -63,40 +62,6 @@ def rename_fairseq_eat_key(key: str) -> str:
     elif not key.startswith("model."):
         key = "model." + key
     return key
-
-
-def is_fairseq_eat_state_dict(state_dict: Dict[str, Any]) -> bool:
-    """Tell whether a state dict uses the fairseq EAT (Data2Vec-multi) key layout.
-
-    Args:
-        state_dict: Mapping of parameter names to tensors
-
-    Returns:
-        bool: True if any key starts with ``modality_encoders.IMAGE.``
-    """
-    return any(key.startswith(_FAIRSEQ_IMAGE_PREFIX) for key in state_dict)
-
-
-def fairseq_eat_to_avex_state_dict(state_dict: Dict[str, Any]) -> Dict[str, Any]:
-    """Convert a fairseq EAT state dict to the key layout of :class:`EATHFModel`.
-
-    Keys are renamed to ``backbone.model.*`` so that the result loads through
-    ``load_model(..., checkpoint_path=...)``. The pretraining decoder
-    (``modality_encoders.IMAGE.decoder.*``) and EMA entries (``_ema*``) are
-    dropped because the HuggingFace encoder has no counterpart for them.
-
-    Args:
-        state_dict: Fairseq EAT state dict (the ``"model"`` entry of the checkpoint)
-
-    Returns:
-        Dict[str, Any]: State dict with ``backbone.model.*`` keys
-    """
-    converted: Dict[str, Any] = {}
-    for key, value in state_dict.items():
-        if key.startswith("_ema") or key.startswith(_FAIRSEQ_DECODER_PREFIX):
-            continue
-        converted["backbone." + rename_fairseq_eat_key(key)] = value
-    return converted
 
 
 def load_fairseq_weights(model: AutoModel, weights_path: str) -> None:
