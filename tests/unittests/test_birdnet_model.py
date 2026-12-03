@@ -203,4 +203,4 @@ def test_warns_once_when_unfreezing(
     with caplog.at_level("WARNING", logger="avex.models.utils.onnx_runtime"):
         birdnet_model_no_classifier.extract_embeddings(audio, freeze_backbone=False)
         birdnet_model_no_classifier.extract_embeddings(audio, freeze_backbone=False)
-    assert caplog.text.count("freeze_backbone=False has no effect on Model") == 1
+    assert caplog.text.count("freeze_backbone=False has no effect on BirdNet") == 1

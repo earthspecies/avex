@@ -15,10 +15,13 @@ def test_ort_providers_keeps_only_available(monkeypatch: pytest.MonkeyPatch) -> 
             return ["AzureExecutionProvider", "CPUExecutionProvider"]
 
     monkeypatch.setattr(oru, "import_onnxruntime", lambda: _Ort)
-    assert oru.ort_providers() == ["CPUExecutionProvider"]
+    assert oru.ort_providers("cuda") == ["CPUExecutionProvider"]
 
     _Ort.get_available_providers = staticmethod(lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
-    assert oru.ort_providers() == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert oru.ort_providers("cuda") == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    assert oru.ort_providers(torch.device("cuda:1")) == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    # A CPU model stays off the GPU even on the onnxruntime-gpu build.
+    assert oru.ort_providers("cpu") == ["CPUExecutionProvider"]
 
 
 def test_warn_if_cpu_fallback_only_for_cuda_without_provider(caplog: pytest.LogCaptureFixture) -> None:
@@ -33,7 +36,7 @@ def test_warn_if_cpu_fallback_only_for_cuda_without_provider(caplog: pytest.LogC
 def test_warn_cannot_unfreeze_fires_once_per_model(caplog: pytest.LogCaptureFixture) -> None:
     model = torch.nn.Identity()
     with caplog.at_level("WARNING", logger=oru.__name__):
-        oru.warn_cannot_unfreeze(model)
-        oru.warn_cannot_unfreeze(model)
-        oru.warn_cannot_unfreeze(torch.nn.Identity())
-    assert caplog.text.count("has no effect on Identity") == 2
+        oru.warn_cannot_unfreeze("M", model)
+        oru.warn_cannot_unfreeze("M", model)
+        oru.warn_cannot_unfreeze("M", torch.nn.Identity())
+    assert caplog.text.count("has no effect on M:") == 2

@@ -38,12 +38,13 @@ class _FakeSession:
 
 @pytest.fixture(autouse=True)
 def fake_session(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
-    """Replace the ONNX Runtime session loader with a fake.
+    """Replace the ONNX Runtime session loader with a fake and make sure ``perch2`` is registered.
 
     Yields:
         None
     """
     monkeypatch.setattr(perch2, "_load_ort_session", lambda *args, **kwargs: _FakeSession())
+    initialize_registry()  # other tests clear the registry; re-populate from the packaged YAMLs
     yield
 
 
@@ -55,6 +56,7 @@ def test_last_layer_resolves_to_single_output() -> None:
     """``target_layers=["last_layer"]`` used to fail: no hookable layers."""
     model = Perch2Model(num_classes=3)
     assert model.register_hooks_for_layers(["last_layer"]) == [Perch2Model.SINGLE_OUTPUT_LAYER]
+    assert model.get_model_layers() == [Perch2Model.SINGLE_OUTPUT_LAYER]
     with pytest.raises(ValueError, match="single embedding output"):
         model.register_hooks_for_layers(["classifier"])
 
@@ -75,7 +77,7 @@ def test_warns_once_when_unfreezing(caplog: pytest.LogCaptureFixture) -> None:
     with caplog.at_level("WARNING", logger="avex.models.utils.onnx_runtime"):
         model.extract_embeddings(_audio(), freeze_backbone=False)
         model.extract_embeddings(_audio(), freeze_backbone=False)
-    assert caplog.text.count("freeze_backbone=False has no effect on Perch2Model") == 1
+    assert caplog.text.count("freeze_backbone=False has no effect on Perch2") == 1
 
 
 def test_sequence_aggregation_shape() -> None:
@@ -107,7 +109,6 @@ def test_online_linear_probe_trains() -> None:
 
 
 def test_registered_in_load_model() -> None:
-    initialize_registry()  # other tests clear the registry; re-populate from the packaged YAMLs
     model = load_model("perch2", device="cpu")
     assert isinstance(model, Perch2Model)
     assert model(_audio(1)).shape == (1, _DIM)

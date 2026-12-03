@@ -16,6 +16,7 @@ from avex.models.base_model import ModelBase
 from avex.models.utils.onnx_runtime import (
     import_onnxruntime,
     ort_providers,
+    wants_cuda,
     warn_cannot_unfreeze,
     warn_if_cpu_fallback,
 )
@@ -26,22 +27,26 @@ _HF_REPO_ID = "justinchuby/Perch-onnx"
 _HF_FILENAME = "perch_v2.onnx"
 _EMBEDDING_DIM = 1536
 
-_ort_session: Any = None
-_ort_session_key: tuple[str, str] | None = None
+# One session per (repo, file, on CUDA?), so a CPU model and a CUDA model in
+# the same process do not share a provider.
+_ort_sessions: dict[tuple[str, str, bool], Any] = {}
 
 
-def _load_ort_session(repo_id: str = _HF_REPO_ID, filename: str = _HF_FILENAME) -> object:
-    global _ort_session, _ort_session_key
-    key = (repo_id, filename)
-    if _ort_session is None or _ort_session_key != key:
+def _load_ort_session(
+    repo_id: str = _HF_REPO_ID,
+    filename: str = _HF_FILENAME,
+    device: str | torch.device = "cpu",
+) -> object:
+    key = (repo_id, filename, wants_cuda(device))
+    if key not in _ort_sessions:
         ort = import_onnxruntime()
         logger.info("Downloading Perch2 ONNX model from %s …", repo_id)
         model_path = hf_hub_download(repo_id=repo_id, filename=filename)
 
-        _ort_session = ort.InferenceSession(model_path, providers=ort_providers())
-        _ort_session_key = key
-        logger.info("Perch2 ONNX session ready (providers: %s)", _ort_session.get_providers())
-    return _ort_session
+        session = ort.InferenceSession(model_path, providers=ort_providers(device))
+        _ort_sessions[key] = session
+        logger.info("Perch2 ONNX session ready (providers: %s)", session.get_providers())
+    return _ort_sessions[key]
 
 
 class Perch2Model(ModelBase):
@@ -85,10 +90,10 @@ class Perch2Model(ModelBase):
         self._hf_repo_id = hf_repo_id
         self._hf_filename = hf_filename
         if not freeze_backbone:
-            warn_cannot_unfreeze(self)
+            warn_cannot_unfreeze("Perch2", self)
 
         # Warm up the session (downloads the model on first use).
-        warn_if_cpu_fallback("Perch2", device, _load_ort_session(hf_repo_id, hf_filename).get_providers())
+        warn_if_cpu_fallback("Perch2", device, _load_ort_session(hf_repo_id, hf_filename, device).get_providers())
 
         if not return_features_only and num_classes is not None and num_classes > 0:
             self.num_classes = num_classes
@@ -110,7 +115,7 @@ class Perch2Model(ModelBase):
         torch.Tensor
             Embeddings with shape ``(B, 1536)``.
         """
-        session = _load_ort_session(self._hf_repo_id, self._hf_filename)
+        session = _load_ort_session(self._hf_repo_id, self._hf_filename, self.device)
         # ONNX Runtime takes numpy, so the batch always goes through host memory,
         # even with the CUDA provider. A 5 s clip is 640 KB; the copy is cheap
         # next to the model, so IOBinding is not worth the complexity here.
@@ -150,6 +155,10 @@ class Perch2Model(ModelBase):
         """
         return self._register_single_output_layer(target_layers)
 
+    def _discover_embedding_layers(self) -> None:
+        # The ONNX graph has no PyTorch layers; list the one output probes can use.
+        self._layer_names = [self.SINGLE_OUTPUT_LAYER]
+
     def enable_gradient_checkpointing(self) -> None:
         logger.warning("Gradient checkpointing not supported for Perch2 ONNX.")
 
@@ -188,14 +197,14 @@ class Perch2Model(ModelBase):
             padding_mask: Unused; accepted for interface compatibility.
             aggregation: ``"mean"``, ``"max"`` or ``"cls_token"`` return
                 ``(B, 1536)``; ``"none"`` returns ``[(B, 1, 1536)]``.
-            freeze_backbone: Accepted for probe compatibility and ignored:
-                ONNX Runtime is never differentiable.
+            freeze_backbone: Accepted for the probe API; ONNX Runtime never
+                tracks PyTorch gradients, so False only logs a warning.
 
         Returns:
             torch.Tensor | list[torch.Tensor]: The embeddings.
         """
         if not freeze_backbone:
-            warn_cannot_unfreeze(self)
+            warn_cannot_unfreeze("Perch2", self)
 
         audio = x["raw_wav"] if isinstance(x, dict) else x
         embeddings = self.extract_features(audio, padding_mask)
