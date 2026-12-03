@@ -14,6 +14,13 @@ import torch
 import torch.nn as nn
 
 from avex.models.base_model import ModelBase
+from avex.models.utils.onnx_runtime import (
+    import_onnxruntime,
+    ort_providers,
+    wants_cuda,
+    warn_cannot_unfreeze,
+    warn_if_cpu_fallback,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +31,11 @@ _SAMPLE_RATE = 48_000
 _CHUNK_SAMPLES = 144_000  # 3 s @ 48 kHz
 _EMBEDDING_DIM = 1024
 
-# Module-level session cache
-_session: Any = None
-_session_key: tuple[str, str] | None = None
-_input_name: str | None = None
-_output_name: str | None = None
-_embedding_output_name: str | None = None  # None if not found in graph
+# Module-level session cache: (repo, file, on CUDA?) -> (session, input name,
+# classifier output name, embedding output name or None if not in the graph).
+# Keyed on the device kind so a CPU model and a CUDA model in the same process
+# do not share a provider.
+_sessions: dict[tuple[str, str, bool], tuple[Any, str, str, str | None]] = {}
 
 
 # --------------------------------------------------------------------------- #
@@ -86,7 +92,9 @@ def _find_embedding_tensor_name(model_proto: object) -> str | None:
     return None
 
 
-def _build_session(repo_id: str, model_filename: str) -> tuple[Any, str, str, str | None]:
+def _build_session(
+    repo_id: str, model_filename: str, device: str | torch.device = "cpu"
+) -> tuple[Any, str, str, str | None]:
     """Download + load ONNX model, returning (session, input_name, output_name, embedding_name).
 
     Modifies the graph in-memory to expose the 1024-d embedding tensor as an
@@ -97,22 +105,13 @@ def _build_session(repo_id: str, model_filename: str) -> tuple[Any, str, str, st
     tuple[Any, str, str, str | None]
         ONNX Runtime session, input name, classifier output name, and optional
         embedding output name.
-
-    Raises
-    ------
-    ImportError
-        If onnxruntime or onnx is not installed.
     """
+    import onnx as onnx_lib
+    import onnx.shape_inference
     from huggingface_hub import hf_hub_download
 
-    try:
-        import onnx as onnx_lib
-        import onnx.shape_inference
-        import onnxruntime as ort
-    except ImportError as e:
-        raise ImportError("onnxruntime and onnx are required.\nuv pip install onnxruntime onnx") from e
-
-    providers = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    ort = import_onnxruntime()
+    providers = ort_providers(device)
 
     def _try_load(filename: str) -> tuple[Any, str, str, str | None]:
         model_path = hf_hub_download(repo_id=repo_id, filename=filename)
@@ -150,22 +149,19 @@ def _build_session(repo_id: str, model_filename: str) -> tuple[Any, str, str, st
 def _load_session(
     repo_id: str = _HF_REPO_ID,
     model_filename: str = _MODEL_FILENAME,
+    device: str | torch.device = "cpu",
 ) -> tuple[Any, str, str, str | None]:
-    global _session, _session_key, _input_name, _output_name, _embedding_output_name
-
-    key = (repo_id, model_filename)
-    if _session is not None and _session_key == key:
-        return _session, _input_name, _output_name, _embedding_output_name
-
-    _session, _input_name, _output_name, _embedding_output_name = _build_session(repo_id, model_filename)
-    _session_key = key
-    logger.info(
-        "BirdNet ONNX ready — providers: %s — input: %s — embedding: %s",
-        _session.get_providers(),
-        _input_name,
-        _embedding_output_name,
-    )
-    return _session, _input_name, _output_name, _embedding_output_name
+    key = (repo_id, model_filename, wants_cuda(device))
+    if key not in _sessions:
+        _sessions[key] = _build_session(repo_id, model_filename, device)
+        session, input_name, _, embedding_name = _sessions[key]
+        logger.info(
+            "BirdNet ONNX ready — providers: %s — input: %s — embedding: %s",
+            session.get_providers(),
+            input_name,
+            embedding_name,
+        )
+    return _sessions[key]
 
 
 # --------------------------------------------------------------------------- #
@@ -207,9 +203,12 @@ class Model(ModelBase):
         self._hf_labels_filename = hf_labels_filename
         self.freeze_backbone = freeze_backbone
         self.return_features_only = return_features_only
+        if not freeze_backbone:
+            warn_cannot_unfreeze("BirdNet", self)
 
         # Warm up session (downloads model on first use)
-        _load_session(hf_repo_id, hf_model_filename)  # noqa: F841
+        session, *_ = _load_session(hf_repo_id, hf_model_filename, device)
+        warn_if_cpu_fallback("BirdNet", device, session.get_providers())
 
         # Load species labels from HF repo
         from huggingface_hub import hf_hub_download
@@ -241,8 +240,8 @@ class Model(ModelBase):
     # ------------------------------------------------------------------ #
 
     def _discover_embedding_layers(self) -> None:
-        if not self._layer_names:
-            self._layer_names = [name for name, mod in self.named_modules() if isinstance(mod, nn.Linear)]
+        # The ONNX graph has no PyTorch layers; list the one output probes can use.
+        self._layer_names = [self.SINGLE_OUTPUT_LAYER]
 
     def enable_gradient_checkpointing(self) -> None:
         logger.warning("Gradient checkpointing not supported for BirdNet ONNX.")
@@ -309,7 +308,7 @@ class Model(ModelBase):
         tuple[torch.Tensor, torch.Tensor | None]
             Logits with shape [N, S] and optional embeddings with shape [N, 1024].
         """
-        session, inp_name, clf_out, emb_out = _load_session(self._hf_repo_id, self._hf_model_filename)
+        session, inp_name, clf_out, emb_out = _load_session(self._hf_repo_id, self._hf_model_filename, self.device)
         chunks_np = chunks.detach().cpu().numpy().astype(np.float32)
 
         if emb_out:
@@ -376,7 +375,7 @@ class Model(ModelBase):
             aggregation: ``"mean"``/``"max"``/``"cls_token"`` pool over chunks to
                 (B, 1024); ``"none"`` returns a list of (1, N_chunks, 1024) tensors.
             freeze_backbone: Accepted for the probe API; ONNX Runtime never
-                tracks PyTorch gradients, so it has no effect here.
+                tracks PyTorch gradients, so False only logs a warning.
 
         Returns:
             torch.Tensor | list[torch.Tensor]: Pooled embeddings or per-clip chunk sequences.
@@ -385,6 +384,8 @@ class Model(ModelBase):
             RuntimeError: If the ONNX graph exposes no embedding output.
             ValueError: If ``aggregation`` is not supported.
         """
+        if not freeze_backbone:
+            warn_cannot_unfreeze("BirdNet", self)
         wav = x["raw_wav"] if isinstance(x, dict) else x
 
         batch: list[torch.Tensor] = []
