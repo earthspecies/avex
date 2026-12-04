@@ -16,6 +16,16 @@ from .registry import get_model_class, get_model_spec, list_model_classes, list_
 logger = logging.getLogger(__name__)
 
 
+# ModelSpec field -> constructor argument, per model type.
+_SPEC_PARAM_ALIASES: dict[str, dict[str, str]] = {
+    "eat_hf": {
+        "eat_norm_mean": "norm_mean",
+        "eat_norm_std": "norm_std",
+        "model_id": "model_name",
+    },
+}
+
+
 def _add_model_spec_params(init_kwargs: dict, model_spec: ModelSpec) -> None:
     """Add model-specific parameters from ModelSpec to init_kwargs.
 
@@ -51,6 +61,14 @@ def _add_model_spec_params(init_kwargs: dict, model_spec: ModelSpec) -> None:
             # Only add if value is not None and not empty string
             if value is not None and value != "":
                 init_kwargs[param_name] = value
+
+    # Some wrappers name their constructor arguments differently from ModelSpec.
+    # Without this mapping the signature filter in build_model_from_spec drops
+    # the values silently and the wrapper falls back to its defaults.
+    for spec_name, init_name in _SPEC_PARAM_ALIASES.get(model_spec.name, {}).items():
+        if spec_name in init_kwargs:
+            value = init_kwargs.pop(spec_name)
+            init_kwargs.setdefault(init_name, value)
 
 
 def build_model(model_name: str, device: str, **kwargs: object) -> ModelBase:

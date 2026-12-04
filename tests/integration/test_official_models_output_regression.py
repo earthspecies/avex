@@ -28,6 +28,10 @@ from tests.integration.torch_numerics_profiles import (
 # ``torch_fingerprint_profile()`` — not one fixture file per Python minor.
 _OFFICIAL_MODEL_OUTPUT_FINGERPRINTS_BY_PROFILE: Final[dict[str, dict[str, str]]] = {
     "torch_2_5_0": {
+        # TODO: regenerate esp_aves2_eat_all / esp_aves2_eat_bio --
+        # scripts/regenerate_official_model_output_fingerprints.py --profile torch_2_5_0
+        # The two values below are stale and will NOT match: they are the output of the
+        # upstream EAT weights, from when the ESP checkpoints were not applied (#223).
         "esp_aves2_eat_all": "c4b84d7f28b6d4fee28702c1d051aecb1109b272028926752cac0ee19df979b5",
         "esp_aves2_eat_bio": "c4b84d7f28b6d4fee28702c1d051aecb1109b272028926752cac0ee19df979b5",
         "esp_aves2_effnetb0_all": "7f1e8cc046287f79a3a2b7413042ff121a3f32c115cf3a487d2b5348e09a4931",
@@ -41,10 +45,15 @@ _OFFICIAL_MODEL_OUTPUT_FINGERPRINTS_BY_PROFILE: Final[dict[str, dict[str, str]]]
         "esp_aves2_sl_beats_all": "b6231fdcb855734ebfddf26e793a46d8e4b3bf61ee950273fdd85affcf85eefe",
         "esp_aves2_sl_beats_bio": "1ad22272d36f3e74d64c5fb98ec31810c9281c1c32e9a2178f10c08004c8bcd6",
         "esp_aves2_sl_eat_all_ssl_all": "0832f0c78523167e0a5439b9a4e96caf115131118549ff9161a01bd6d03a5b2e",
+        # TODO: regenerate -- stale since the eat_norm_mean/std of the YAML reach the model (#224).
         "esp_aves2_sl_eat_bio_ssl_all": "a9302a12a55bb6c1379b2dc42a22c15150eab12d039f7ad8c8d793a5dc31af70",
     },
     # torch 2.6.x through 2.9.x CPU probes (2.6.0, 2.7.1, 2.8.0, 2.9.1).
     "torch_2_6_0": {
+        # TODO: regenerate esp_aves2_eat_all / esp_aves2_eat_bio --
+        # scripts/regenerate_official_model_output_fingerprints.py --profile torch_2_6_0
+        # The two values below are stale and will NOT match: they are the output of the
+        # upstream EAT weights, from when the ESP checkpoints were not applied (#223).
         "esp_aves2_eat_all": "c4b84d7f28b6d4fee28702c1d051aecb1109b272028926752cac0ee19df979b5",
         "esp_aves2_eat_bio": "c4b84d7f28b6d4fee28702c1d051aecb1109b272028926752cac0ee19df979b5",
         "esp_aves2_effnetb0_all": "801ebab010118dd0f07f0a07d0f18f5aa64f2f1270fe4bc2123342c081fa1b53",
@@ -58,10 +67,15 @@ _OFFICIAL_MODEL_OUTPUT_FINGERPRINTS_BY_PROFILE: Final[dict[str, dict[str, str]]]
         "esp_aves2_sl_beats_all": "c01e92839305633644aa62346b3b3a4cf086e46083ae6db2b7f4b3fede3a8f5d",
         "esp_aves2_sl_beats_bio": "1c9e8459e2cf0038a0d062b3f414d18678d10997db95300aa7f1dc7288411fb2",
         "esp_aves2_sl_eat_all_ssl_all": "cc2ce5ffe5a91c79552cddd5401fe001bcaf28abeb79f39dddae69c14cd93b73",
+        # TODO: regenerate -- stale since the eat_norm_mean/std of the YAML reach the model (#224).
         "esp_aves2_sl_eat_bio_ssl_all": "5c241d38231194d10648a2556fb9859bb8eb28993e6b9ab78d59c423740ade1b",
     },
     # torch 2.10.x and 2.11.x stack from the current locked dependency set (see uv.lock).
     "torch_2_11_0": {
+        # TODO: regenerate esp_aves2_eat_all / esp_aves2_eat_bio --
+        # scripts/regenerate_official_model_output_fingerprints.py --profile torch_2_11_0
+        # The two values below are stale and will NOT match: they are the output of the
+        # upstream EAT weights, from when the ESP checkpoints were not applied (#223).
         "esp_aves2_eat_all": "c4b84d7f28b6d4fee28702c1d051aecb1109b272028926752cac0ee19df979b5",
         "esp_aves2_eat_bio": "c4b84d7f28b6d4fee28702c1d051aecb1109b272028926752cac0ee19df979b5",
         "esp_aves2_effnetb0_all": "801ebab010118dd0f07f0a07d0f18f5aa64f2f1270fe4bc2123342c081fa1b53",
@@ -72,6 +86,7 @@ _OFFICIAL_MODEL_OUTPUT_FINGERPRINTS_BY_PROFILE: Final[dict[str, dict[str, str]]]
         "esp_aves2_sl_beats_all": "7dedd023d6b167c3aa23cfa5461cca3fd80cc5411e32598cc29941fe1820dcbf",
         "esp_aves2_sl_beats_bio": "824b0aa66302d4fe4fee452913c81770eb7f1bd63653890a0d84ede5ac461851",
         "esp_aves2_sl_eat_all_ssl_all": "cc21667c9aca79fc2fb946685b28c7ef5dfee587181297d52fc5110832e05616",
+        # TODO: regenerate -- stale since the eat_norm_mean/std of the YAML reach the model (#224).
         "esp_aves2_sl_eat_bio_ssl_all": "61f01e24bfa200f109063bd68af78ad9fd38a0d5422a12919e65efd263a12ecf",
     },
 }

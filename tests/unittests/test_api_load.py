@@ -674,6 +674,37 @@ class TestLoadCheckpoint:
         with pytest.raises(FileNotFoundError):
             _load_checkpoint(test_model, str(checkpoint_path), "cpu", keep_classifier=False)
 
+    def test_raises_when_no_parameter_matches(self, test_model: ModelBase, tmp_path: Path) -> None:
+        """A checkpoint whose keys match nothing in the model must not load silently."""
+        checkpoint_path = tmp_path / "checkpoint.pt"
+        original_backbone_weight = test_model.backbone.weight.clone()
+
+        # Key layout of another architecture (e.g. a fairseq EAT export)
+        checkpoint = {
+            "blocks.0.attn.proj.weight": torch.randn(64, 128),
+            "modality_encoders.IMAGE.local_encoder.proj.bias": torch.randn(64),
+        }
+        torch.save(checkpoint, checkpoint_path)
+
+        with pytest.raises(RuntimeError, match="0/4 parameters matched"):
+            _load_checkpoint(test_model, str(checkpoint_path), "cpu", keep_classifier=False)
+
+        assert torch.equal(test_model.backbone.weight, original_backbone_weight)
+
+    def test_partial_match_loads_and_warns(
+        self, test_model: ModelBase, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A checkpoint covering a minority of the parameters loads, with a warning."""
+        checkpoint_path = tmp_path / "checkpoint.pt"
+        new_bias = torch.randn(64)
+        torch.save({"backbone.bias": new_bias}, checkpoint_path)
+
+        with caplog.at_level("WARNING", logger="avex.models.utils.load"):
+            _load_checkpoint(test_model, str(checkpoint_path), "cpu", keep_classifier=False)
+
+        assert torch.equal(test_model.backbone.bias, new_bias)
+        assert "Only 1/4 model parameters were found" in caplog.text
+
 
 class TestLoadFromModelSpec:
     """Test _load_from_modelspec internal function behavior."""

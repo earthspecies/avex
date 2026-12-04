@@ -39,6 +39,30 @@ from avex.utils.utils import universal_torch_load
 
 logger = logging.getLogger(__name__)
 
+_FAIRSEQ_IMAGE_PREFIX = "modality_encoders.IMAGE."
+
+
+def rename_fairseq_eat_key(key: str) -> str:
+    """Rename a fairseq EAT key to the HuggingFace ``EATModel`` naming convention.
+
+    Args:
+        key: Original fairseq key name
+
+    Returns:
+        str: Renamed key for the HuggingFace model (``model.*``)
+    """
+    if key == "modality_encoders.IMAGE.context_encoder.norm.weight":
+        # return "model.fc_norm.weight"
+        return "model.pre_norm.weight"
+    if key == "modality_encoders.IMAGE.context_encoder.norm.bias":
+        # return "model.fc_norm.bias"
+        return "model.pre_norm.bias"
+    if key.startswith(_FAIRSEQ_IMAGE_PREFIX):
+        key = "model." + key[len(_FAIRSEQ_IMAGE_PREFIX) :]
+    elif not key.startswith("model."):
+        key = "model." + key
+    return key
+
 
 def load_fairseq_weights(model: AutoModel, weights_path: str) -> None:
     """Load fairseq weights into HuggingFace model.
@@ -51,27 +75,7 @@ def load_fairseq_weights(model: AutoModel, weights_path: str) -> None:
         weights_path: Path to the fairseq checkpoint file
     """
 
-    def _rename_key(key: str) -> str:
-        """Rename fairseq keys to match HuggingFace naming convention.
-
-        Args:
-            key: Original fairseq key name
-
-        Returns:
-            str: Renamed key for HuggingFace model
-        """
-        if key == "modality_encoders.IMAGE.context_encoder.norm.weight":
-            # return "model.fc_norm.weight"
-            return "model.pre_norm.weight"
-        if key == "modality_encoders.IMAGE.context_encoder.norm.bias":
-            # return "model.fc_norm.bias"
-            return "model.pre_norm.bias"
-        img_prefix = "modality_encoders.IMAGE."
-        if key.startswith(img_prefix):
-            key = "model." + key[len(img_prefix) :]
-        elif not key.startswith("model."):
-            key = "model." + key
-        return key
+    _rename_key = rename_fairseq_eat_key
 
     alt_model = universal_torch_load(weights_path)["model"]
 
