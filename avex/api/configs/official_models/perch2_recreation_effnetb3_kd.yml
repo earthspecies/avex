@@ -1,0 +1,27 @@
+---
+# Perch 2.0 recreation: EfficientNet-B3 distilled from the full-scale XenoMAE multi-head model (token-level (log-mean-exp) species head; better within-species (call type / individual) structure).
+# INTERNAL, not released: weights are in the ESP GCS bucket. Backbone-only checkpoint (41 MB; the training heads
+# are not included). Input: waveform (B, samples) at 32 kHz in [-1, 1]; the model computes its own log-mel.
+# return_features_only=True gives the feature map (B, 1536, 4, T'), one time position per 320 ms.
+checkpoint_path: gs://foundation-models/perch2-recreation/slim/perch2_multihead_recipe_b3kd_features.pt
+
+model_spec:
+  name: efficientnet
+  pretrained: false
+  device: cuda
+  efficientnet_variant: b3
+  audio_config:
+    sample_rate: 32000
+    n_fft: 1024
+    hop_length: 320
+    win_length: 640
+    window: hann
+    n_mels: 128
+    representation: perch_log_mel
+    normalize: false
+    center: false
+    target_length_seconds: 5
+    window_selection: random
+    extra_config:
+      f_min: 60.0
+      f_max: 16000.0
