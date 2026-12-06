@@ -172,12 +172,28 @@ class MultiHeadTargetsConfig(BaseModel):
     # Takes precedence over ``fine_labels``. Off (None) by default.
     fine_label_path: str | None = None
     fine_label_path_feature: str = "32khz_path"
+    # Time-local fine targets (needs fine_label_path): a parquet of labelled events with columns
+    # key, species, begin, end (seconds in the recording), cluster (e.g. call-type clusters of the
+    # recording's own-species BirdCODE calls, scripts/perch2/callclusters_cluster.py). Adds per-row
+    # lists mh_fev_begin / mh_fev_end / mh_fev_fine; the train collater then labels each
+    # pseudolabel-guided crop with the fine classes of the events inside it (falling back to the
+    # recording's ``mh_fine``). Off (None) by default.
+    fine_event_path: str | None = None
     # Drop rows where any of these columns is null/empty (e.g. recordings without a pre-resampled
     # 32 kHz file: their originals can be mp3/m4a, which the loader cannot decode from GCS).
     require_features: list[str] = Field(default_factory=list)
     # Keep a random fraction of the rows (smoke tests). Applied before any map is fitted.
     subset_fraction: float | None = None
     subset_seed: int = 42
+    # Target-focus filter (e.g. regional fine-tuning; off by default). Applied to the TRAIN rows AFTER every label map
+    # and the source ids are fitted, so head sizes stay those of the full corpus (a checkpoint trained on it loads
+    # unchanged). A row is kept if its species is in ``focus_species_path`` (JSON list, or dict with "species") OR its
+    # coordinates (``focus_latlon_features``) fall in one of ``focus_boxes`` ([lat_min, lat_max, lon_min, lon_max]).
+    # Rows with neither (e.g. AudioSet) are dropped unless ``focus_keep_unlabelled``. Not applied to val/test (maps pinned).
+    focus_species_path: str | None = None
+    focus_boxes: list[list[float]] | None = None
+    focus_latlon_features: list[str] = Field(default_factory=lambda: ["latitudeDecimal", "longitudeDecimal"])
+    focus_keep_unlabelled: bool = False
 
 
 class MultiHeadTargets:
@@ -465,6 +481,9 @@ class MultiHeadTargets:
         )
         if cfg.fit_sources:
             num_sources = int(df["mh_source"].max()) + 1 if n else 0
+        if (getattr(cfg, "focus_species_path", None) or getattr(cfg, "focus_boxes", None)) and not cfg.label_maps:
+            df = self._focus_filter(df)
+            n = len(df)
 
         stats = {
             "rows": n,
@@ -489,6 +508,7 @@ class MultiHeadTargets:
             "num_classes": len(maps["species"]),
             "stats": {**stats, **pseudo_stats, **fine_stats},
             "has_pseudolabels": bool(cfg.pseudolabel_path),
+            "has_fine_events": bool(getattr(cfg, "fine_label_path", None) and getattr(cfg, "fine_event_path", None)),
         }
         if is_polars:
             from alp_data.backends.polars_backend import PolarsBackend
@@ -497,6 +517,46 @@ class MultiHeadTargets:
         from alp_data.backends.pandas_backend import PandasBackend
 
         return PandasBackend(df.to_pandas(), streaming=False), metadata
+
+    def _focus_filter(self, df: Any) -> Any:  # noqa: ANN401
+        """Keep the train rows of the target species / region (see ``focus_*`` in the config).
+
+        Returns
+        -------
+        Any
+            The filtered polars frame.
+        """
+        import json
+
+        import polars as pl
+
+        cfg = self.cfg
+        keep = pl.lit(False)
+        parts = {}
+        if cfg.focus_species_path and cfg.species_feature in df.columns:
+            with open(cfg.focus_species_path) as fh:
+                sp = json.load(fh)
+            sp = sp["species"] if isinstance(sp, dict) else sp
+            e = pl.col(cfg.species_feature).cast(pl.Utf8).is_in(list(sp)).fill_null(False)
+            parts["species"] = e
+            keep = keep | e
+        lat_c, lon_c = (cfg.focus_latlon_features + [None, None])[:2]
+        if cfg.focus_boxes and lat_c in df.columns and lon_c in df.columns:
+            lat = pl.col(lat_c).cast(pl.Float64, strict=False)
+            lon = pl.col(lon_c).cast(pl.Float64, strict=False)
+            e = pl.lit(False)
+            for la0, la1, lo0, lo1 in cfg.focus_boxes:
+                e = e | lat.is_between(la0, la1) & lon.is_between(lo0, lo1)
+            e = e.fill_null(False)
+            parts["region"] = e
+            keep = keep | e
+        if cfg.focus_keep_unlabelled:
+            keep = keep | (pl.col("mh_species") < 0)
+        before = len(df)
+        counts = df.select([v.sum().alias(k) for k, v in parts.items()]).row(0, named=True) if parts else {}
+        df = df.filter(keep)
+        logger.warning("multihead_targets: focus filter kept %d of %d train rows (matches: %s)", len(df), before, counts)
+        return df
 
     def _join_pseudolabels(self, df: Any, species_map: dict[str, int]) -> tuple[Any, dict]:  # noqa: ANN401
         """Attach BirdCODE detection events to each recording.
@@ -616,17 +676,64 @@ class MultiHeadTargets:
             .otherwise(None)
             .alias("_mh_fl_class")
         )
-        fine_map = pinned or {v: i for i, v in enumerate(sorted(df["_mh_fl_class"].drop_nulls().unique().to_list()))}
+        ev = None
+        if getattr(cfg, "fine_event_path", None):
+            ev = pl.read_parquet(cfg.fine_event_path).select(
+                pl.col("key").cast(pl.Utf8),
+                pl.col("species").cast(pl.Utf8).alias("_mh_fev_species"),
+                pl.col("begin").cast(pl.Float32),
+                pl.col("end").cast(pl.Float32),
+                (pl.col("species").cast(pl.Utf8) + "|" + pl.col("cluster").cast(pl.Utf8)).alias("_mh_fev_class"),
+            )
+        classes = set(df["_mh_fl_class"].drop_nulls().unique().to_list())
+        if ev is not None:
+            classes |= set(ev["_mh_fev_class"].unique().to_list())
+        fine_map = pinned or {v: i for i, v in enumerate(sorted(classes))}
         df = df.with_columns(
             pl.col("_mh_fl_class")
             .replace_strict(fine_map, default=None, return_dtype=pl.Int32)
             .fill_null(-1)
             .alias("mh_fine")
-        ).drop(["_mh_fl_key", "_mh_fl_species", "_mh_fl_class"])
+        ).drop(["_mh_fl_species", "_mh_fl_class"])
+        stats = {}
+        if ev is not None:
+            ev = (
+                ev.with_columns(
+                    pl.col("_mh_fev_class").replace_strict(fine_map, default=None, return_dtype=pl.Int32).alias("_fid")
+                )
+                .filter(pl.col("_fid").is_not_null())
+                .sort(["key", "begin"])
+                .group_by("key", maintain_order=True)
+                .agg(
+                    pl.col("_mh_fev_species").first(),
+                    pl.col("begin").alias("mh_fev_begin"),
+                    pl.col("end").alias("mh_fev_end"),
+                    pl.col("_fid").alias("mh_fev_fine"),
+                )
+            )
+            df = df.join(ev, left_on="_mh_fl_key", right_on="key", how="left", maintain_order="left")
+            # only events of the row's own species, on rows that have a species
+            own_ev = (pl.col(cfg.species_feature).cast(pl.Utf8) == pl.col("_mh_fev_species")) & (
+                pl.col("mh_species") >= 0
+            )
+            df = df.with_columns(
+                [
+                    pl.when(own_ev).then(pl.col(c)).otherwise(None).fill_null(pl.lit([], dtype=dt)).alias(c)
+                    for c, dt in (
+                        ("mh_fev_begin", pl.List(pl.Float32)),
+                        ("mh_fev_end", pl.List(pl.Float32)),
+                        ("mh_fev_fine", pl.List(pl.Int32)),
+                    )
+                ]
+            ).drop("_mh_fev_species")
+            stats["fine_event_rows"] = int((df["mh_fev_fine"].list.len() > 0).sum())
+            stats["fine_events_joined"] = int(df["mh_fev_fine"].list.len().sum())
+        df = df.drop("_mh_fl_key")
         stats = {
             "fine_label_file_rows": len(lab),
             "fine_label_rows_joined": int((df["mh_fine"] >= 0).sum()),
             "fine_label_classes": len(fine_map),
+            **stats,
         }
         logger.warning("multihead_targets fine labels (%s): %s", cfg.fine_label_path, stats)
         return df, fine_map, stats

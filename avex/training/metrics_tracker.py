@@ -94,7 +94,11 @@ class MetricsTracker:
         additional_metrics : Optional[Dict[str, float]], optional
             Additional metrics (e.g., component losses), by default None
         """
-        self.total_loss += loss.item() * batch_size
+        if getattr(self, "lazy", False) and isinstance(loss, torch.Tensor):
+            # Speed option (multihead.sync_free): accumulate on the GPU, read once in the getters.
+            self.total_loss += loss.detach().float() * batch_size
+        else:
+            self.total_loss += loss.item() * batch_size
         self.total_samples += batch_size
 
         if self.training_mode == "clip":
@@ -122,6 +126,27 @@ class MetricsTracker:
                 # Legacy format: int count
                 self.total_correct += metrics_data
 
+    def _materialise(self) -> None:
+        """Turn GPU-tensor running totals (lazy mode) into Python floats with a single host sync."""
+        keys = [k for k, v in self.component_totals.items() if isinstance(v, torch.Tensor)]
+        vals = [self.component_totals[k] for k in keys]
+        lazy_loss = isinstance(self.total_loss, torch.Tensor)
+        lazy_corr = isinstance(self.total_correct, torch.Tensor)
+        if lazy_loss:
+            vals.append(self.total_loss)
+        if lazy_corr:
+            vals.append(self.total_correct)
+        if not vals:
+            return
+        flat = torch.stack([v.detach().float().reshape(()) for v in vals]).tolist()
+        for k, v in zip(keys, flat):
+            self.component_totals[k] = v
+        rest = flat[len(keys):]
+        if lazy_loss:
+            self.total_loss = rest.pop(0)
+        if lazy_corr:
+            self.total_correct = rest.pop(0)
+
     def get_batch_metrics(self) -> Tuple[float, float]:
         """Get current batch-level metrics.
 
@@ -130,6 +155,7 @@ class MetricsTracker:
         Tuple[float, float]
             Average loss and accuracy so far
         """
+        self._materialise()
         if self.total_samples == 0:
             return 0.0, 0.0
 
@@ -161,6 +187,7 @@ class MetricsTracker:
         Dict[str, float]
             Component metrics averaged over samples
         """
+        self._materialise()
         if not self.component_totals or self.total_samples == 0:
             return {}
 
@@ -174,6 +201,7 @@ class MetricsTracker:
         Tuple[float, Dict[str, float]]
             Average loss and dictionary of metric values
         """
+        self._materialise()
         # Synchronize final metrics across ranks
         if torch.distributed.is_available() and torch.distributed.is_initialized():
             torch.distributed.barrier()

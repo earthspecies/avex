@@ -1,0 +1,49 @@
+# Retrieval (+clustering) for the NatureLM-audio-tiny EfficientNet-B0 audio encoder
+# (run tiny_s2u_plus_v5_mlp31_avpos_enc9_v0.02, step 190023; top 9 feature stages fine-tuned
+# inside the LM, v6 mixture from 170k) vs its init, the supervised effnet_32khz_v0.
+# dataset_config is patched per benchmark by jobs/eval_suite_retrieval_nlm_tiny_effnet.sh.
+# cnn.pt pinned from the rotating local ckpt dir; GCS original:
+#   gs://foundation-models/naturelm-audio-2-mini/tiny_s2u_plus_v5_mlp31_avpos_enc9_v0.02/190023
+dataset_config: configs/data_configs/benchmark_cbi.yml
+
+training_params:
+  train_epochs: 1
+  lr: 0.001
+  batch_size: 32
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: false
+  amp_dtype: bf16
+
+experiments:
+  - run_name: effnet_nlm_tiny_190k
+    run_config: configs/run_configs/32kHz/effnet_32khz_eval.yml
+    pretrained: false
+    checkpoint_path: /home/david_earthspecies_org/esp-data-dev/models/nlm_tiny_effnet/tiny_s2u_v0.02_190023_cnn.pt
+    probe_config: &probe
+      probe_type: linear
+      target_layers: ["model.features"]
+      aggregation: "mean"
+      input_processing: "pooled"
+      freeze_backbone: true
+      online_training: false
+
+  - run_name: effnet_32khz_v0
+    run_config: configs/run_configs/32kHz/effnet_32khz_eval.yml
+    pretrained: false
+    checkpoint_path: /home/david_earthspecies_org/esp-data-dev/models/effnet_32khz_v0/final_model.pt
+    probe_config: *probe
+
+save_dir: evaluation_results/suite_retrieval_nlm_tiny_effnet
+results_csv_path: evaluation_results/suite_retrieval_nlm_tiny_effnet/results.csv
+
+device: cuda
+seed: 42
+num_workers: 8
+
+eval_modes:
+  - retrieval
+  - clustering
+
+offline_embeddings:
+  overwrite_embeddings: true

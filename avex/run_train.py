@@ -162,6 +162,14 @@ def main(config_path: Path, patches: tuple[str, ...] | None = None) -> None:
         )
         if result.missing_keys:
             logger.warning("Missing keys (first 8): %s", result.missing_keys[:8])
+        # A pooled species head that the checkpoint does not have starts from the token-level species head: a
+        # linear head on the mean feature gives the mean of its per-position logits, a sensible starting point.
+        if "species_pooled.weight" in result.missing_keys and "heads.species.weight" in state:
+            pooled = getattr(model, "species_pooled", None)
+            if pooled is not None and pooled.weight.shape == state["heads.species.weight"].shape:
+                pooled.weight.data.copy_(state["heads.species.weight"])
+                pooled.bias.data.copy_(state["heads.species.bias"])
+                logger.info("species_pooled head initialised from heads.species of the init checkpoint")
 
     # --------------------------------------------------------------
     # Optional 1st-stage backbone freeze for two-stage fine-tuning
@@ -190,13 +198,13 @@ def main(config_path: Path, patches: tuple[str, ...] | None = None) -> None:
     # Save label_map for reference
     label_map = train_dl.dataset.metadata.get("label_map", {})
     if label_map:
-        with (output_dir / "label_map.json").open("w") as f:
+        with fs.open(str(output_dir / "label_map.json"), "w") as f:
             json.dump(label_map, f, indent=2)
         logger.info(f"Saved label_map with {len(label_map)} classes to {output_dir / 'label_map.json'}")
     else:
         logger.warning("No label_map found in dataset metadata")
     if multihead_meta:
-        with (output_dir / "multihead_label_maps.json").open("w") as f:
+        with fs.open(str(output_dir / "multihead_label_maps.json"), "w") as f:
             json.dump(multihead_meta["label_maps"], f, indent=2)
 
     # Create experiment logger

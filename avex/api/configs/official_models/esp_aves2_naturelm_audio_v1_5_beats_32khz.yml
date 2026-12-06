@@ -1,0 +1,61 @@
+---
+# ESP-AVES2: NatureLM-audio v1.5 BEATs, 32 kHz variant.
+#
+# This is the SSL BEATs audio encoder from the NatureLM-audio v1.5 checkpoint
+# `stage_2.5_v3_qwen35_32khz_v0.00` (step 300000). It uses the "32 kHz trick":
+# the BEATs fbank front-end keeps its 16 kHz configuration (sample_frequency=16000,
+# 400-sample window, n_fft=512, mel_fb [257,128]) but is fed 32 kHz audio. Because
+# the window/hop are fixed in samples, the effective window is 12.5 ms and the hop is
+# 5 ms, and the mel filters map onto real content up to 16 kHz. Do NOT set
+# sample_frequency=32000 here: that would rebuild the front-end to window=800 /
+# mel_fb [513,128], which mismatches (and silently drops) the checkpoint's baked-in
+# `fbank.window` / `fbank.mel_fb` buffers. The 32 kHz only lives in audio_config.sample_rate.
+#
+# Encoder config verified against NatureLM's own configs:
+#   configs/evaluation/model_stage2.5_v3_300000.yml
+#   configs/train_config_stage_3_32khz_v1_qwen_multimodal_v3.yaml (lines 26-61)
+checkpoint_path: /home/david_earthspecies_org/esp-data-dev/esp-research/projects/NatureLM-audio-v1.5/ckpt/stage_2.5_v3_qwen35_32khz_v0.00/300000/model/audio_encoder/beats.pt
+
+model_spec:
+  name: beats
+  pretrained: false
+  device: cuda
+  use_naturelm: true
+  init_config:
+    activation_dropout: 0.0
+    activation_fn: gelu
+    attention_dropout: 0.1
+    conv_bias: false
+    conv_pos: 128
+    conv_pos_groups: 16
+    deep_norm: true
+    dropout: 0.1
+    dropout_input: 0.1
+    embed_dim: 512
+    encoder_attention_heads: 12
+    encoder_embed_dim: 768
+    encoder_ffn_embed_dim: 3072
+    encoder_layerdrop: 0.0
+    encoder_layers: 12
+    # This checkpoint is an SSL encoder with no AudioSet predictor head (252 keys),
+    # so finetuned_model must be false (the v1 entry uses true + predictor_class).
+    finetuned_model: false
+    gru_rel_pos: true
+    input_patch_size: 16
+    layer_norm_first: false
+    layer_wise_gradient_decay_ratio: 0.6
+    max_distance: 800
+    num_buckets: 320
+    relative_position_embedding: true
+    sample_frequency: 16000.0
+    num_mel_bins: 128
+    frame_length: 25.0
+    frame_shift: 10.0
+    fbank_mean: 15.41663
+    fbank_std: 6.55582
+  audio_config:
+    sample_rate: 32000
+    representation: raw
+    normalize: false
+    target_length_seconds: 10
+    window_selection: random

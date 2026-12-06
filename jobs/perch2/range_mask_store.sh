@@ -8,7 +8,7 @@
 #SBATCH --time=2:00:00
 #SBATCH --output="/home/%u/logs/%j_perch2_rangemask.log"
 #SBATCH --job-name="perch2-rangemask"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
 
 cd ~/sound-event-detection
 export PYTHONPYCACHEPREFIX=/scratch/$USER/pycache/$SLURM_JOB_ID

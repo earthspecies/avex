@@ -8,6 +8,8 @@ Parts (EVAL_PARTS, comma-separated; default all):
   otters   Giant Otters call types: embeddings only (retrieval ROC-AUC is the number to watch)
   dart     Dartmouth Avian Soundscapes, development sites: known-species prediction and
            unseen-species embeddings   (dart_holdout = the held-back sites, on request only)
+  a2o      A2O annotated soundscapes, Eastern Australia (Zenodo 23108062), 5 s windows; on request
+           only (EVAL_PARTS=a2o; manifest from scripts/perch2/a2o/build_a2o_manifest.py)
 
 Species prediction (val / pow / dart), for the linear and the prototype head:
   cmAP (class-mean average precision), macro AUROC, top-1 accuracy, macro F1
@@ -118,14 +120,15 @@ def fit_window(wav: torch.Tensor, centre: bool) -> torch.Tensor:
     return F.pad(wav, (0, max(0, WIN - wav.numel())))
 
 
-def cached_windows(name: str, n: int, load_one) -> tuple[np.ndarray, list]:  # noqa: ANN001
+def cached_windows(name: str, n: int, load_one, cache_dir: str | None = None) -> tuple[np.ndarray, list]:  # noqa: ANN001
     """Fixed evaluation windows as an int16 memmap plus per-window labels (None = unreadable).
 
     ``load_one(i)`` returns ``(float waveform tensor of length WIN, labels)`` and is only called
     the first time; afterwards the arrays are read from the cache directory.
     """
-    wav_fp = os.path.join(CACHE_DIR, f"{name}_{SR}_{WIN}.npy")
-    lab_fp = os.path.join(CACHE_DIR, f"{name}_{SR}_{WIN}.json")
+    cache_dir = cache_dir or CACHE_DIR
+    wav_fp = os.path.join(cache_dir, f"{name}_{SR}_{WIN}.npy")
+    lab_fp = os.path.join(cache_dir, f"{name}_{SR}_{WIN}.json")
     if os.path.exists(wav_fp) and os.path.exists(lab_fp):
         return np.load(wav_fp, mmap_mode="r"), json.load(open(lab_fp))
     t0 = time.time()
@@ -142,7 +145,7 @@ def cached_windows(name: str, n: int, load_one) -> tuple[np.ndarray, list]:  # n
         items = list(ex.map(safe, range(n)))
     arr = np.stack([w for w, _ in items])
     labels = [lab for _, lab in items]
-    os.makedirs(CACHE_DIR, exist_ok=True)
+    os.makedirs(cache_dir, exist_ok=True)
     tmp = f"{wav_fp}.{os.getpid()}.tmp.npy"
     np.save(tmp, arr)
     os.replace(tmp, wav_fp)
@@ -322,7 +325,8 @@ def ebird_code_index(codes: set[str]) -> tuple[dict[str, int], dict[str, str]]:
     """eBird code -> class index: v2021 scientific name, known synonyms, v2025 name, unique epithet."""
     from avex.data.ebird_taxonomy import load as load_ebird
 
-    synonyms = {"Corthylio calendula": "Regulus calendula", "Dryobates villosus": "Leuconotopicus villosus"}
+    synonyms = {"Corthylio calendula": "Regulus calendula", "Dryobates villosus": "Leuconotopicus villosus",
+                "Drepanis coccinea": "Vestiaria coccinea"}  # iiwi (UHH): eBird 2021 name vs our label map
     t21, t25 = load_ebird("v2021"), load_ebird("v2025")
     by_epithet: dict[str, list[str]] = {}
     for name in species_map:
@@ -805,6 +809,126 @@ def part_dart(subset: str = "dev") -> None:
         )
 
 
+# A2O windows are rebuilt from GCS in ~15 s, so they are cached on node-local scratch (no audio on NFS).
+A2O_CACHE = os.environ.get("A2O_CACHE") or (
+    f"/scratch/{os.environ.get('USER', 'user')}/a2o_eval_cache" if os.path.isdir("/scratch") else CACHE_DIR
+)
+A2O_MANIFEST = os.path.expanduser(
+    os.environ.get("A2O_MANIFEST", "~/esp-data-dev/perch2/eval_data/a2o_doohan/a2o_eval_manifest.json")
+)
+
+
+# Spelling variants / older lumps in our label maps (used by part_a2o only; BirdSet mapping unchanged).
+# Trichoglossus moluccanus (Rainbow Lorikeet) was part of T. haematodus before the split.
+A2O_SYNONYMS = {
+    "Trichoglossus moluccanus": "Trichoglossus haematodus",
+    "Corcorax melanorhamphos": "Corcorax melanoramphos",
+    "Artamus leucorynchus": "Artamus leucorhynchos",
+    "Stizoptera bichenovii": "Taeniopygia bichenovii",
+    "Cacomantis pallidus": "Heteroscenes pallidus",
+    "Neophema bourkii": "Neopsephotus bourkii",
+    "Taeniopygia guttata": "Taeniopygia castanotis",
+}
+
+
+def part_a2o() -> None:
+    """A2O annotated soundscapes (Doohan et al., Zenodo 23108062): BirdSet-style 5 s windows, every
+    window scored (empty ones are negatives). Off by default (EVAL_PARTS=a2o). One scoring per label
+    set in the manifest (e.g. ``expert``, and others if present). eBird codes are mapped to our label
+    map through ``ebird_code_index`` and, failing that, through the dataset's IOC scientific name."""
+    t0 = time.time()
+    man = json.load(open(A2O_MANIFEST))
+    wins, seconds = man["windows"], float(man["window_seconds"])
+    files = sorted({w["file"] for w in wins})
+    tag = f"a2o_{man.get('version', 'v1')}_{len(wins)}w"
+    cached = os.path.exists(os.path.join(A2O_CACHE, f"{tag}_{SR}_{WIN}.npy"))
+    store: dict[str, torch.Tensor] = {}
+    if not cached:  # read every recording once (FLAC on GCS), then slice the windows
+        from alp_data.io import anypath, audio_stereo_to_mono, read_audio
+
+        def read_file(rel: str) -> None:
+            audio, rate = read_audio(anypath(man["audio_root"]) / rel)
+            audio = audio_stereo_to_mono(audio, mono_method="average").astype(np.float32)
+            if rate != SR:
+                import librosa
+
+                audio = librosa.resample(audio, orig_sr=rate, target_sr=SR)
+            store[rel] = torch.from_numpy(audio)
+
+        with ThreadPoolExecutor(16) as ex:
+            list(ex.map(read_file, files))
+
+    def load_one(i: int):  # noqa: ANN202
+        w = wins[i]
+        a = store[w["file"]]
+        s = int(round(w["start"] * SR))
+        return fit_window(a[s : s + int(seconds * SR)], centre=False), w["labels"]
+
+    windows, labels = cached_windows(tag, 0 if cached else len(wins), load_one, cache_dir=A2O_CACHE)
+    store.clear()
+    out = embed(windows)
+    ok = np.array([lab is not None for lab in labels])
+    out = {k: v[ok] for k, v in out.items()}
+    labels = [lab for lab in labels if lab is not None]
+    sci_of = {c: s.get("sci_ioc") for c, s in man["species"].items()}
+    res_all: dict = {"n_windows": int(ok.sum()), "n_files": len(files), "window_seconds": seconds}
+    for lset in man["label_sets"]:
+        codes = [lab.get(lset, []) for lab in labels]
+        all_codes = {c for labs in codes for c in labs}
+        code_index, how = ebird_code_index(all_codes)
+        for c in sorted(all_codes - set(code_index)):  # fall back to the IOC name, then A2O synonyms
+            name = sci_of.get(c)
+            if name in species_map:
+                code_index[c], how[c] = species_map[name], f"IOC name: {name}"
+            elif A2O_SYNONYMS.get(name) in species_map:
+                code_index[c], how[c] = species_map[A2O_SYNONYMS[name]], f"synonym: {name} -> {A2O_SYNONYMS[name]}"
+        unmapped = sorted(all_codes - set(code_index))
+        n_ev = {c: sum(c in labs for labs in codes) for c in all_codes}
+        y, _ = multihot(codes, code_index, n_species)
+        res = {
+            "n": int(len(y)),
+            "n_labelled_any": int(sum(bool(labs) for labs in codes)),
+            "n_labelled_mapped": int((y.sum(1) > 0).sum()),
+            "codes": len(all_codes),
+            "codes_mapped": len(code_index),
+            "unmapped_codes": {c: n_ev[c] for c in unmapped},
+            "unmapped_window_labels": int(sum(n_ev[c] for c in unmapped)),
+            "mapped_window_labels": int(sum(n_ev[c] for c in code_index)),
+            "fuzzy_mapped": {c: v for c, v in how.items()},
+        }
+        for head in ("species", "proto"):
+            if head in out and (y.sum(0) > 0).any():
+                res[head] = species_metrics(out[head], y, multilabel=True)
+                cols = np.flatnonzero(y.sum(0) > 0)
+                lab = y.sum(1) > 0
+                res[head]["top1_in_set"] = float(
+                    y[lab][:, cols][np.arange(int(lab.sum())), out[head][lab][:, cols].argmax(1)].mean()
+                )
+                # per eBird code (for comparisons on the classes two label maps share)
+                res[head]["ap_per_code"] = {
+                    c: float(average_precision_score(y[:, k], out[head][:, k]))
+                    for c, k in code_index.items()
+                    if y[:, k].sum() > 0
+                }
+                res[head]["auroc_per_code"] = {
+                    c: float(roc_auc_score(y[:, k], out[head][:, k]))
+                    for c, k in code_index.items()
+                    if 0 < y[:, k].sum() < len(y)
+                }
+        res_all[lset] = res
+        print(
+            f"a2o [{lset}]: {res['n']} windows, {res['n_labelled_mapped']}/{res['n_labelled_any']} labelled (mapped/any), "
+            f"{res['codes_mapped']}/{res['codes']} codes mapped, unmapped window-labels "
+            f"{res['unmapped_window_labels']} vs mapped {res['mapped_window_labels']}"
+        )
+        print_species("a2o", res)
+        for head in ("species", "proto"):
+            if head in res:
+                print(f"  a2o {head:7s} top1_in_set={res[head]['top1_in_set']:.4f}")
+    results["a2o"] = res_all
+    print(f"a2o done ({time.time() - t0:.0f}s)")
+
+
 # ------------------------------------------------------------------ run
 random.seed(0)
 RUNNERS = [
@@ -817,6 +941,7 @@ RUNNERS = [
     ("birdset", part_birdset),
     ("repertoire", part_repertoire),
     ("bzunseen", part_bzunseen),
+    ("a2o", part_a2o),  # off by default: EVAL_PARTS=a2o
 ]
 t_all = time.time()
 failed = []

@@ -73,7 +73,52 @@ def get_model(model_config: ModelSpec, num_classes: int) -> ModelBase:
         from avex.models.efficientnet_multihead import Model as MultiHeadEfficientNet
 
         mh = (model_config.extra_config or {}).get("multihead", {})
-        return MultiHeadEfficientNet(
+        if mh.get("backbone", "efficientnet") == "xenomae":
+            # XenoMAE ViT-B/16 encoder (ESP bioacoustic-ssl) under the same heads; off unless multihead.backbone is set.
+            from avex.models.xenomae_multihead import Model as XenoMAEMultiHead
+
+            return XenoMAEMultiHead(
+                device=model_config.device,
+                audio_config=model_config.audio_config,
+                pretrained=model_config.pretrained,
+                head_sizes=mh.get("head_sizes"),
+                num_sources=mh.get("num_sources", 0),
+                num_prototypes=mh.get("num_prototypes", 4),
+                source_rank=mh.get("source_rank", 512),
+                dropout=mh.get("dropout", 0.0),
+                compile_backbone=mh.get("compile_backbone", False),
+                specaug=mh.get("specaug"),
+                contrast_dim=int((mh.get("cola") or {}).get("proj_dim", 0) or 0),
+                species_bias_init=(
+                    -math.log(max(2, (mh.get("head_sizes") or {}).get("species", 2)))
+                    if mh.get("species_loss") == "bce"
+                    else None
+                ),
+                xenomae=mh.get("xenomae"),
+            )
+        if mh.get("backbone", "efficientnet") == "clap2":
+            # LAION CLAP2 audio tower (NaFlexVit) under the same heads; needs open_clip_torch in the job venv.
+            from avex.models.clap2_multihead import Model as Clap2MultiHead
+
+            return Clap2MultiHead(
+                device=model_config.device,
+                audio_config=model_config.audio_config,
+                pretrained=model_config.pretrained,
+                head_sizes=mh.get("head_sizes"),
+                num_sources=mh.get("num_sources", 0),
+                num_prototypes=mh.get("num_prototypes", 4),
+                source_rank=mh.get("source_rank", 512),
+                dropout=mh.get("dropout", 0.0),
+                compile_backbone=mh.get("compile_backbone", False),
+                contrast_dim=int((mh.get("cola") or {}).get("proj_dim", 0) or 0),
+                species_bias_init=(
+                    -math.log(max(2, (mh.get("head_sizes") or {}).get("species", 2)))
+                    if mh.get("species_loss") == "bce"
+                    else None
+                ),
+                clap2=mh.get("clap2"),
+            )
+        mh_model = MultiHeadEfficientNet(
             pretrained=model_config.pretrained,
             device=model_config.device,
             audio_config=model_config.audio_config,
@@ -88,12 +133,24 @@ def get_model(model_config: ModelSpec, num_classes: int) -> ModelBase:
             contrast_dim=int((mh.get("cola") or {}).get("proj_dim", 0) or 0),
             # Optional masked log-mel reconstruction decoder (multihead.recon; off unless that block is given).
             recon=mh.get("recon") or None,
+            # Optional token-level species head (multihead.species_pool: lme); default mean pooling.
+            species_pool=mh.get("species_pool", "mean"),
+            # Optional second species head on the mean-pooled embedding (default off).
+            species_pooled_head=bool(mh.get("species_pooled_head", False)),
+            species_pooled_proj=mh.get("species_pooled_proj"),
+            # Optional projection for teacher->student embedding distillation (multihead.kd.proj_dim; default off).
+            kd_proj_dim=int((mh.get("kd") or {}).get("proj_dim", 0) or 0),
+            # Speed only: torch.compile mode of the backbone (multihead.compile_mode, e.g. reduce-overhead = CUDA graphs).
+            compile_mode=mh.get("compile_mode"),
             species_bias_init=(
                 -math.log(max(2, (mh.get("head_sizes") or {}).get("species", 2)))
                 if mh.get("species_loss") == "bce"
                 else None
             ),
         )
+        # multihead.kd.embed_output: evaluation reports kd_proj(embedding) (teacher space) as the embedding.
+        mh_model.kd_embed_output = bool((mh.get("kd") or {}).get("embed_output", False))
+        return mh_model
     elif model_name == "aves_bio":
         return AVESModel(
             num_classes=num_classes,

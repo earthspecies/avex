@@ -1,0 +1,56 @@
+---
+# EfficientNet-B0 32 kHz run config for frozen-backbone evaluation (retrieval/clustering/probe).
+# Same front-end as effnet_32khz_v0 and as NatureLM-audio-tiny's `avex_cnn` encoder
+# (esp_research/audio_encoders/avex_cnn.py: 256 mels, n_fft/win 800, hop 160, normalize).
+# Checkpoint supplied via the experiment's checkpoint_path:
+#   - effnet_32khz_v0 final_model.pt (supervised AnimalSpeak, the NLM-tiny init), or
+#   - NLM-tiny audio_encoder/cnn.pt (bare `features.*` keys; the prefix-aware loader adds `model.`).
+# Mean aggregation over time of the (B, 1280, 8, T) map -> 10240-d, i.e. the same per-frame
+# feature NLM-tiny feeds its bridge with freq_mode=concat (up to a channel permutation).
+model_spec:
+  name: efficientnet
+  pretrained: false
+  device: cuda
+  efficientnet_variant: b0
+  audio_config:
+    sample_rate: 32000
+    n_fft: 800
+    hop_length: 160
+    win_length: 800
+    window: hann
+    n_mels: 256
+    representation: mel_spectrogram
+    normalize: true
+    target_length_seconds: 10
+    window_selection: random
+
+dataset_config: configs/data_configs/data_base.yml
+output_dir: "./runs/effnet_32khz_eval"
+run_name: effnet_32khz_eval
+label_type: supervised
+preprocessing: null
+sr: 32000
+debug_mode: false
+logging: mlflow
+resume_from_checkpoint: null
+
+training_params:
+  train_epochs: 20
+  lr: 0.0001
+  batch_size: 64
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: true
+  amp_dtype: bf16
+
+scheduler:
+  name: cosine
+  warmup_steps: 500
+  min_lr: 1e-6
+
+loss_function: cross_entropy
+seed: 42
+num_workers: 10
+wandb_project: avex
+
+augmentations: []

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Dict, Optional, Union
 
 import torch
 import torch.nn as nn
-from alp_data.io import AnyPathT, anypath, exists
+from alp_data.io import AnyPathT, anypath, exists, filesystem_from_path
 from alp_data.io.paths import PureCloudPath
 
 from avex.configs import RunConfig
@@ -141,7 +141,8 @@ class CheckpointManager:
 
         # Save checkpoint
         if isinstance(ckpt_path, PureCloudPath):
-            with ckpt_path.open("wb") as f:
+            # Streams to the bucket (fsspec); alp-data cloud paths have no .open()
+            with filesystem_from_path(ckpt_path).open(str(ckpt_path), "wb") as f:
                 torch.save(checkpoint, f)
         else:
             torch.save(checkpoint, ckpt_path)

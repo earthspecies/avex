@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Probe the structure of the rana_sierrae and duponts_lark_calls source archives (no outputs kept
 # except file listings). Submit:
-#   sbatch --partition=cpu --qos=naturelm --mem=16G --cpus-per-task=4 --time=3:00:00 \
+#   sbatch --partition=cpu --qos=normal --mem=16G --cpus-per-task=4 --time=3:00:00 \
 #     --job-name=perch2-rep-ingest2 --output=/home/%u/logs/%j_perch2_rep_ingest2.log \
 #     jobs/perch2/rana_lark_repertoire_probe.sh
 cd ~/avex

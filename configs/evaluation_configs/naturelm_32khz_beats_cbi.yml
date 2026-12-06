@@ -1,0 +1,44 @@
+# CBI correctness eval for NatureLM-audio v1.5 BEATs (32 kHz).
+# Frozen backbone + linear probe on GCS-native CBI (dataset_name: beans, cbi_* splits).
+dataset_config: configs/data_configs/benchmark_cbi.yml
+
+training_params:
+  train_epochs: 900
+  lr: 0.001
+  batch_size: 32
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: false
+  amp_dtype: bf16
+
+experiments:
+  - run_name: beats_naturelm_32khz
+    run_config: configs/run_configs/32kHz/beats_naturelm_32khz.yml
+    pretrained: false
+    checkpoint_path: /home/david_earthspecies_org/esp-data-dev/esp-research/projects/NatureLM-audio-v1.5/ckpt/stage_2.5_v3_qwen35_32khz_v0.00/300000/model/audio_encoder/beats.pt
+    probe_config:
+      probe_type: linear
+      target_layers: ["backbone"]
+      aggregation: "mean"
+      input_processing: "pooled"
+      freeze_backbone: true
+      online_training: false
+
+save_dir: evaluation_results/naturelm_32khz_beats_cbi
+results_csv_path: evaluation_results/all_models_results.csv
+
+device: cuda
+seed: 42
+num_workers: 8
+
+eval_modes:
+  - probe
+  - retrieval
+  - clustering
+
+offline_embeddings:
+  overwrite_embeddings: true
+  # BEATs @ 32 kHz emits ~992 frames/clip; unpooled ("none") caches are ~43 GB
+  # per split and gzip-bound. A frozen linear probe with aggregation=mean is
+  # numerically equivalent to storing mean-pooled embeddings, so store pooled.
+  probe_storage_aggregation: mean

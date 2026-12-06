@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the rana_sierrae and duponts_lark_calls call-type validation sets under
 # ~/esp-data-dev/perch2/repertoire_val/. CPU only; downloads go to node-local scratch and are removed.
-#   sbatch --partition=cpu --qos=naturelm --mem=16G --cpus-per-task=4 --time=3:00:00 \
+#   sbatch --partition=cpu --qos=normal --mem=16G --cpus-per-task=4 --time=3:00:00 \
 #     --job-name=perch2-rep-ingest2 --output=/home/%u/logs/%j_perch2_rep_ingest2.log \
 #     [--export=ALL,ONLY=rana|lark] jobs/perch2/rana_lark_repertoire_build.sh
 cd ~/avex

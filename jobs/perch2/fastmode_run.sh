@@ -11,7 +11,8 @@
 #SBATCH --mem=120G
 #SBATCH --output="/home/%u/logs/%A_perch2_fastmode.log"
 #SBATCH --job-name="perch2-fast"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
+#SBATCH --time=47:00:00
 
 cd ~/avex
 # Per-job bytecode cache: right after an edit NFS can still report the old mtime, and Python
@@ -35,6 +36,15 @@ if [[ "$(hostname)" == *h100* ]]; then
   # H100 driver supports CUDA 12.x only; the locked torch wheel is the CUDA 13 build.
   uv pip install --python "$PY" --reinstall-package torch --reinstall-package torchvision --reinstall-package torchaudio \
       torch==2.11.0 torchvision==0.26.0 torchaudio==2.11.0 --index-url https://download.pytorch.org/whl/cu126
+fi
+# Opt-in extra packages for this job's venv only (pyproject/uv.lock untouched): EXTRA_PIP='pkg>=x ...'.
+# A CLAP2-backbone config (multihead.backbone: clap2) needs open_clip_torch (and the timm>=1.0.30 it pulls in).
+if [ -z "${EXTRA_PIP:-}" ] && grep -qE '^\s*backbone:\s*clap2\s*$' "$CONFIG"; then EXTRA_PIP='open_clip_torch>=4.2.1'; fi
+if [ -n "${EXTRA_PIP:-}" ]; then
+  TORCH_NOW=$("$PY" -c 'import torch; print(torch.__version__.split("+")[0])')
+  # shellcheck disable=SC2086
+  uv pip install --python "$PY" $EXTRA_PIP "torch==$TORCH_NOW"
+  "$PY" -c 'import torch, timm; print("EXTRA_PIP done: torch", torch.__version__, "timm", timm.__version__)'
 fi
 source jobs/perch2/alp_data_branch_env.sh
 

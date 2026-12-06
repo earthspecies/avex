@@ -60,7 +60,7 @@ def get_optimizer(
     #  Parameter grouping – honour `weight_decay_scale` & `param_group`      #
     # --------------------------------------------------------------------- #
 
-    grouped: dict[tuple[float, str], list[torch.nn.Parameter]] = {}
+    grouped: dict[tuple[float, str, float], list[torch.nn.Parameter]] = {}
     for p in params:
         if not p.requires_grad:
             continue
@@ -76,16 +76,20 @@ def get_optimizer(
         if hasattr(p, "param_group"):
             group_name = p.param_group or group_name
 
-        grouped.setdefault((scale, group_name), []).append(p)
+        # Optional per-parameter learning-rate multiplier (e.g. layer-wise LR decay of a pretrained ViT,
+        # set by avex.models.xenomae_multihead); 1.0 for every parameter that does not carry one.
+        lr_scale = float(getattr(p, "lr_scale", 1.0))
+
+        grouped.setdefault((scale, group_name, lr_scale), []).append(p)
 
     # Build param-group dicts with effective weight-decay = base * scale
     param_groups = []
-    for (scale, gname), plist in grouped.items():
+    for (scale, gname, lr_scale), plist in grouped.items():
         param_groups.append(
             {
                 "params": plist,
                 "weight_decay": weight_decay * float(scale),
-                "lr": lr,
+                "lr": lr * lr_scale,
                 "group_name": gname,
                 **({"betas": tuple(adam_betas)} if adam_betas is not None else {}),
             }

@@ -1,0 +1,80 @@
+---
+# NatureLM-audio v1.5 BEATs (32 kHz "trick") run config for evaluation.
+# The BEATs fbank front-end keeps its 16 kHz config (sample_frequency=16000) but
+# is fed 32 kHz audio (audio_config.sample_rate=32000). See the registry entry
+# avex/api/configs/official_models/esp_aves2_naturelm_audio_v1_5_beats_32khz.yml
+# for the full rationale. Checkpoint is supplied via the experiment's checkpoint_path.
+model_spec:
+  name: beats
+  pretrained: false
+  device: cuda
+  use_naturelm: true
+  init_config:
+    activation_dropout: 0.0
+    activation_fn: gelu
+    attention_dropout: 0.1
+    conv_bias: false
+    conv_pos: 128
+    conv_pos_groups: 16
+    deep_norm: true
+    dropout: 0.1
+    dropout_input: 0.1
+    embed_dim: 512
+    encoder_attention_heads: 12
+    encoder_embed_dim: 768
+    encoder_ffn_embed_dim: 3072
+    encoder_layerdrop: 0.0
+    encoder_layers: 12
+    finetuned_model: false
+    gru_rel_pos: true
+    input_patch_size: 16
+    layer_norm_first: false
+    layer_wise_gradient_decay_ratio: 0.6
+    max_distance: 800
+    num_buckets: 320
+    relative_position_embedding: true
+    sample_frequency: 16000.0
+    num_mel_bins: 128
+    frame_length: 25.0
+    frame_shift: 10.0
+    fbank_mean: 15.41663
+    fbank_std: 6.55582
+  audio_config:
+    sample_rate: 32000
+    representation: raw
+    normalize: false
+    target_length_seconds: 10
+    window_selection: random
+
+dataset_config: configs/data_configs/data_base.yml
+output_dir: "./runs/beats_naturelm_32khz"
+run_name: beats_naturelm_32khz
+label_type: supervised
+preprocessing: null
+sr: 32000
+debug_mode: false
+logging: mlflow
+resume_from_checkpoint: null
+
+training_params:
+  train_epochs: 20
+  lr: 0.0001
+  batch_size: 64
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: true
+  amp_dtype: bf16
+
+scheduler:
+  name: cosine
+  warmup_steps: 500
+  min_lr: 1e-6
+
+loss_function: cross_entropy
+seed: 42
+num_workers: 10
+wandb_project: avex
+
+# No augmentations for frozen-backbone probing (the 16 kHz noise banks would also
+# be sample-rate-mismatched against 32 kHz audio).
+augmentations: []

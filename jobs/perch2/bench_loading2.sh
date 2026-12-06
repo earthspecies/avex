@@ -8,7 +8,8 @@
 #SBATCH --mem=100G
 #SBATCH --output="/home/%u/logs/%A_perch2_bench2.log"
 #SBATCH --job-name="perch2-bench2"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
+#SBATCH --time=47:00:00
 
 cd ~/avex
 TOK=$(curl -s -H 'Metadata-Flavor: Google' \

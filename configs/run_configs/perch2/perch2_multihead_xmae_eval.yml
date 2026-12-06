@@ -1,0 +1,44 @@
+---
+# Frozen XenoMAE ViT-B/16 backbone of the multi-head XenoMAE run (multihead.backbone: xenomae) for the avex
+# retrieval/clustering suite. Model: avex/models/xenomae_eval.py (front-end + encoder only; head keys of the
+# training checkpoint are ignored). Embedding = the multi-head model's `embedding` output, as scored by
+# scripts/perch2/eval_fastmode.py: mean of the final-norm patch tokens (768-d) of a 5 s chunk.
+# target_length_seconds 5 = one 5 s window per clip (first 5 s; shorter clips zero-padded), as for Perch 2.0
+# (configs/run_configs/pretrained/perch2_eval.yml) and the B3 recreation (perch2_multihead_eval.yml).
+model_spec:
+  name: xenomae_eval
+  pretrained: false
+  device: cuda
+  audio_config:
+    sample_rate: 32000
+    representation: raw
+    normalize: false
+    target_length_seconds: 5
+    window_selection: random
+
+dataset_config: configs/data_configs/data_base.yml
+output_dir: ./runs/perch2/multihead_xmae_eval
+run_name: perch2_multihead_xmae_eval
+label_type: supervised
+preprocessing: null
+sr: 32000
+debug_mode: false
+logging: mlflow
+resume_from_checkpoint: null
+training_params:
+  train_epochs: 1
+  lr: 0.0001
+  batch_size: 64
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: false
+  amp_dtype: bf16
+scheduler:
+  name: cosine
+  warmup_steps: 500
+  min_lr: 1e-6
+loss_function: cross_entropy
+seed: 42
+num_workers: 10
+wandb_project: avex
+augmentations: []

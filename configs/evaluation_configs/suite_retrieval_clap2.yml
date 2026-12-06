@@ -1,0 +1,46 @@
+# Retrieval (+clustering) for the LAION CLAP2 audio towers (arXiv 2611.11592) on the avex suite, as
+# candidate warm-start encoders. dataset_config is patched per benchmark by
+# jobs/eval_suite_retrieval_clap2.sh. Embedding = encode_audio(normalize=True): attention-pooled,
+# projected clip embedding (large 960-d, small 512-d). 32 kHz, up to 10 s, collater padding trimmed.
+dataset_config: configs/data_configs/individual_id_gcs.yml
+
+training_params:
+  train_epochs: 1
+  lr: 0.001
+  batch_size: 32
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: false
+  amp_dtype: bf16
+
+experiments:
+  - run_name: clap2_large
+    run_config: configs/run_configs/pretrained/clap2_large_eval.yml
+    pretrained: true
+    probe_config: &probe
+      probe_type: linear
+      # clap2.Model.extract_embeddings ignores hooks and returns the pooled embedding directly.
+      target_layers: []
+      aggregation: "mean"
+      input_processing: "pooled"
+      freeze_backbone: true
+      online_training: false
+
+  - run_name: clap2_small
+    run_config: configs/run_configs/pretrained/clap2_small_eval.yml
+    pretrained: true
+    probe_config: *probe
+
+save_dir: evaluation_results/suite_retrieval_clap2
+results_csv_path: evaluation_results/suite_retrieval_clap2/results.csv
+
+device: cuda
+seed: 42
+num_workers: 8
+
+eval_modes:
+  - retrieval
+  - clustering
+
+offline_embeddings:
+  overwrite_embeddings: true

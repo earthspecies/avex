@@ -9,7 +9,7 @@
 #SBATCH --time=12:00:00
 #SBATCH --output="/home/%u/logs/%j_perch2_archive.log"
 #SBATCH --job-name="perch2-archive"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
 PREFIX=${GCS_PREFIX:-gs://foundation-models/perch2-recreation}
 cd ~/avex/runs/perch2
 echo test > /tmp/perch2_write_test_$$ && gsutil -q cp /tmp/perch2_write_test_$$ "$PREFIX/_write_test" && gsutil -q rm "$PREFIX/_write_test" \

@@ -1,0 +1,36 @@
+# Retrieval (+clustering) for the final full-scale multi-head XenoMAE ViT-B/16 run
+# (runs/perch2/multihead_recipe_xmae/2026-11-28_04-26-57, final_model.pt). dataset_config, save_dir and
+# checkpoint_path are patched per benchmark by jobs/perch2/eval_retrieval_xmae.sh, which first writes a
+# backbone-only copy of the checkpoint (frontend.* + encoder.*, ~350 MB) to node-local /scratch.
+dataset_config: configs/data_configs/benchmark_cbi.yml
+training_params:
+  train_epochs: 1
+  lr: 0.001
+  batch_size: 32
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: false
+  amp_dtype: bf16
+experiments:
+  - run_name: perch2_xmae_final
+    run_config: configs/run_configs/perch2/perch2_multihead_xmae_eval.yml
+    pretrained: false
+    checkpoint_path: /home/david_earthspecies_org/avex/runs/perch2/multihead_recipe_xmae/2026-11-28_04-26-57/final_model.pt
+    probe_config:
+      probe_type: linear
+      # xenomae_eval.Model.extract_embeddings ignores hooks and returns the pooled 768-d embedding directly.
+      target_layers: []
+      aggregation: mean
+      input_processing: pooled
+      freeze_backbone: true
+      online_training: false
+save_dir: evaluation_results/suite_retrieval_perch2_xmae
+results_csv_path: evaluation_results/suite_retrieval_perch2_xmae/results.csv
+device: cuda
+seed: 42
+num_workers: 8
+eval_modes:
+  - retrieval
+  - clustering
+offline_embeddings:
+  overwrite_embeddings: true

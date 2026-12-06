@@ -101,6 +101,9 @@ class Trainer:
         self.strategy = strategy
         self.checkpoint_manager = checkpoint_manager
         self.metrics_tracker = metrics_tracker
+        # Speed option multihead.sync_free: per-step metrics stay on the GPU until they are logged.
+        if getattr(getattr(strategy, "settings", None), "sync_free", False):
+            self.metrics_tracker.lazy = True
 
         # Setup model for training
         self.model.to(self.device)
@@ -146,7 +149,10 @@ class Trainer:
             logger.info("Clustering evaluation enabled")
 
         # Load checkpoint if specified
-        if is_main_process() and resume_from_checkpoint:
+        # Every rank loads the checkpoint: the model is already wrapped in DDP here (DDP only
+        # broadcasts weights at wrap time) and each rank keeps its own optimizer state, so loading
+        # on rank 0 alone left the other ranks on the initial weights with a fresh optimizer.
+        if resume_from_checkpoint:
             self._load_checkpoint(resume_from_checkpoint)
 
         # Broadcast training state in distributed setting
@@ -242,12 +248,21 @@ class Trainer:
         context_mgr = torch.enable_grad() if train else torch.no_grad()
         is_main = is_main_process()
 
+        # Opt-in background host->GPU copy of the next batch (audio_config.extra_config.gpu_prefetch).
+        src = loader
+        if train and self.device.type == "cuda":
+            _ax = getattr(getattr(self.config.model_spec, "audio_config", None), "extra_config", None) or {}
+            if _ax.get("gpu_prefetch", False):
+                from avex.training.prefetch import DevicePrefetcher
+
+                src = DevicePrefetcher(loader, self.device, depth=int(_ax.get("gpu_prefetch_depth", 2)))
+
         with context_mgr:
-            iterator = enumerate(loader)
+            iterator = enumerate(src)
             if is_main:
                 iterator = enumerate(
                     tqdm(
-                        loader,
+                        src,
                         desc=f"{'Train' if train else 'Eval '} Epoch {epoch}",
                         leave=False,
                     )
@@ -260,9 +275,16 @@ class Trainer:
             _t_prev = _time.perf_counter()
             _wait = _work = 0.0
             _n_timed = 0
+            # Opt-in phase timing / profiler / early stop (env vars, see avex.training.step_timing); off by default.
+            from avex.training.step_timing import StepTimer
+
+            _st = StepTimer(self.device) if train else None
+            self._step_timer = _st
             for i, batch in iterator:
                 _t_got = _time.perf_counter()
                 _wait += _t_got - _t_prev
+                if _st is not None:
+                    _st.step_begin(i + 1)
                 if train:
                     self.global_updates += 1
                     # Update EAT SSL teacher *before* forward pass
@@ -292,6 +314,8 @@ class Trainer:
                 if train:
                     # Backward pass and optimization
                     self._backward_step(result.loss)
+                    if _st is not None:
+                        _st.step_end(i + 1)
 
                 _t_prev = _time.perf_counter()
                 _work += _t_prev - _t_got
@@ -311,7 +335,13 @@ class Trainer:
                         )
                         _wait = _work = 0.0
                         _n_timed = 0
+                    if _st is not None:
+                        _msg = _st.report()
+                        if _msg and is_main:
+                            logger.info(_msg)
                     _t_prev = _time.perf_counter()
+                if _st is not None:
+                    _st.maybe_stop(i + 1)
 
         # Get final epoch metrics
         return self.metrics_tracker.get_epoch_metrics()
@@ -329,7 +359,11 @@ class Trainer:
 
         # Moves tensors to the device; also restores NumpyTransport batches (int16 audio -> float
         # on the device).
+        _st = getattr(self, "_step_timer", None) if self.model.training else None
         batch = batch_to_torch(batch, self.device)
+        if _st is not None:
+            _st.dump(batch)
+            _st.mark("h2d")
 
         # Debug: Log before forward pass
         if is_main_process() and hasattr(self, "_debug_first_forward") and not self._debug_first_forward:
@@ -339,6 +373,8 @@ class Trainer:
         # Forward pass with AMP
         with autocast(enabled=self.amp_enabled, dtype=self.amp_dtype):
             result = self.strategy.forward(self.model, batch)
+        if _st is not None:
+            _st.mark("forward")
 
         # Debug: Log after forward pass
         if (
@@ -356,16 +392,23 @@ class Trainer:
         """Perform backward pass and optimization step."""
         self.optimizer.zero_grad()
 
+        _st = getattr(self, "_step_timer", None)
         if self.scaler is not None:
             self.scaler.scale(loss).backward()
+            if _st is not None:
+                _st.mark("backward")
             self.scaler.step(self.optimizer)
             self.scaler.update()
         else:
             loss.backward()
+            if _st is not None:
+                _st.mark("backward")
             self.optimizer.step()
 
         if self.scheduler is not None:
             self.scheduler.step()
+        if _st is not None:
+            _st.mark("optimizer")
 
     def _log_batch_progress(self, step: int, total_steps: int) -> None:
         """Log batch-level progress."""
@@ -632,12 +675,25 @@ class Trainer:
             # Use SLURM-aware device index
             device_index = get_local_device_index()
             logger.info(f"Using CUDA device index {device_index} for DDP")
+            # Opt-in DDP settings (model_spec.extra_config.multihead.ddp; speed only, gradients are unchanged):
+            #   gradient_as_bucket_view - gradients live in the all-reduce buckets (no copy in and out);
+            #   bucket_cap_mb           - bucket size (default 25);
+            #   find_unused_parameters  - default true (as before).
+            _ddp = (((self.config.model_spec.extra_config or {}).get("multihead") or {}).get("ddp") or {})
+            _kw = {}
+            if _ddp.get("gradient_as_bucket_view"):
+                _kw["gradient_as_bucket_view"] = True
+            if _ddp.get("bucket_cap_mb"):
+                _kw["bucket_cap_mb"] = float(_ddp["bucket_cap_mb"])
+            if _ddp:
+                logger.info("DDP options: %s", _ddp)
             wrapped_model = parallel.DistributedDataParallel(
                 model,
                 device_ids=[device_index],
                 output_device=device_index,
                 broadcast_buffers=False,  # Avoid sync issues with dynamic buffers
-                find_unused_parameters=True,
+                find_unused_parameters=bool(_ddp.get("find_unused_parameters", True)),
+                **_kw,
             )
         else:
             # For CPU or when device index is None

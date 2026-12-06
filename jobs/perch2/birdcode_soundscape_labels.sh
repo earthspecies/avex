@@ -10,7 +10,8 @@
 #SBATCH --mem=120G
 #SBATCH --output="/home/%u/logs/%A_perch2_birdcode.log"
 #SBATCH --job-name="hc-birdcode"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
+#SBATCH --time=47:00:00
 
 cd ~/sound-event-detection
 export PYTHONPYCACHEPREFIX=/scratch/$USER/pycache/$SLURM_JOB_ID

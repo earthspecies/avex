@@ -3,7 +3,7 @@
 # CPU only. Uses its own venv on node-local scratch (the shared ~/avex/.venv is not touched).
 #   sbatch --export=ALL,STAGE=probe|zlist|monk|zebra|both|capprobe|capuchin   (probe first: it fetches the raw files into $RAW) jobs/perch2/repertoire_ingest.sh
 #SBATCH --partition=cpu
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=16G

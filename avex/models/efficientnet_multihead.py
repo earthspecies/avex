@@ -129,6 +129,11 @@ class Model(EfficientNet):
         specaug: Optional[Dict[str, float]] = None,
         contrast_dim: int = 0,
         recon: Optional[Dict[str, Any]] = None,
+        species_pool: str = "mean",
+        kd_proj_dim: int = 0,
+        compile_mode: Optional[str] = None,
+        species_pooled_head: bool = False,
+        species_pooled_proj: Optional[List[int]] = None,
     ) -> None:
         super().__init__(
             num_classes=None,
@@ -155,6 +160,8 @@ class Model(EfficientNet):
         self.has_heads = bool(self.head_sizes) or self.num_sources > 0
 
         self.dropout = nn.Dropout(dropout)
+        # "mean": species head on the mean embedding (default); "lme": per-position logits, log-mean-exp.
+        self.species_pool = str(species_pool or "mean")
         self.heads = nn.ModuleDict({name: nn.Linear(self.feat_dim, n) for name, n in self.head_sizes.items()})
 
         n_species = self.head_sizes.get("species", 0)
@@ -171,6 +178,25 @@ class Model(EfficientNet):
             if self.has_proto:
                 nn.init.constant_(self.proto_bias, float(species_bias_init))
 
+        # Optional SECOND species head on the mean-pooled embedding (multihead.species_pooled_head; default off).
+        # With species_pool "lme" the main species loss reaches the backbone through single positions only, so the
+        # mean-pooled vector served as "the embedding" is not a training target of the species loss; this head makes
+        # it one (as in Perch 2.0, whose species head reads the pooled embedding). Output key: "species_pooled".
+        if species_pooled_head and n_species > 0:
+            # Optional disposable projector between the embedding and the pooled classifier
+            # (multihead.species_pooled_proj: [2048, 512]; SL-MLP / t-ReX): Linear-BN-ReLU per hidden width, then
+            # the classifier. The served embedding stays the pooled backbone feature.
+            if species_pooled_proj:
+                layers: List[nn.Module] = []
+                d = self.feat_dim
+                for h in species_pooled_proj:
+                    layers += [nn.Linear(d, int(h)), nn.BatchNorm1d(int(h)), nn.ReLU(inplace=True)]
+                    d = int(h)
+                layers.append(nn.Linear(d, n_species))
+                self.species_pooled = nn.Sequential(*layers)
+            else:
+                self.species_pooled = nn.Linear(self.feat_dim, n_species)
+
         if self.num_sources > 0:
             self.source_proj = nn.Linear(self.feat_dim, source_rank, bias=False)
             self.source_out = nn.Linear(source_rank, self.num_sources)
@@ -181,6 +207,11 @@ class Model(EfficientNet):
             self.contrast_proj = nn.Sequential(
                 nn.Linear(self.feat_dim, 1024), nn.ReLU(inplace=True), nn.Linear(1024, int(contrast_dim))
             )
+
+        # Optional linear projection of the embedding onto a teacher's embedding space, used only by the
+        # teacher->student embedding-distillation loss (multihead.kd.proj_dim, kd.embed: cos); not used at inference.
+        if kd_proj_dim and kd_proj_dim > 0:
+            self.kd_proj = nn.Linear(self.feat_dim, int(kd_proj_dim))
 
         # Optional masked log-mel reconstruction (MAE-style, see ReconDecoder); built only when the
         # ``multihead.recon`` block is given with a mode other than "off".
@@ -213,7 +244,11 @@ class Model(EfficientNet):
         self._compiled_features = None
         if compile_backbone:
             try:
-                object.__setattr__(self, "_compiled_features", torch.compile(self.model.features))
+                # compile_mode (default None = torch's default): e.g. "reduce-overhead" replays the backbone as CUDA
+                # graphs (~2.3k -> ~0.5k kernel launches per training step); speed only.
+                object.__setattr__(
+                    self, "_compiled_features", torch.compile(self.model.features, mode=compile_mode or None)
+                )
                 logger.info("Backbone feature extractor will be compiled with torch.compile")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("torch.compile unavailable (%s); running the backbone uncompiled", exc)
@@ -447,7 +482,10 @@ class Model(EfficientNet):
         if not self.has_heads:
             return super().forward(x, padding_mask)  # (B, C, F, T)
 
-        spec = self.process_audio(x)
+        from avex.training.step_timing import rf
+
+        with rf("ph:frontend"):
+            spec = self.process_audio(x)
         rcfg = getattr(self, "recon_cfg", None)
         recon_on = self.training and rcfg is not None and str(rcfg.get("mode", "same")) in ("same", "none")
         if recon_on:
@@ -458,24 +496,44 @@ class Model(EfficientNet):
         if self.training and self.specaug:
             spec = self._spec_augment(spec)
         spec = spec.contiguous(memory_format=torch.channels_last)
-        if recon_on:
-            feats, r_taps = self._features_for_recon(spec)
-        elif self.gradient_checkpointing and self.training:
-            feats = self._checkpointed_features(spec)
-        elif self._compiled_features is not None:
-            feats = self._compiled_features(spec)  # (B, C, F, T)
-        else:
-            feats = self.model.features(spec)  # (B, C, F, T)
+        with rf("ph:backbone"):
+            if recon_on:
+                feats, r_taps = self._features_for_recon(spec)
+            elif self.gradient_checkpointing and self.training:
+                feats = self._checkpointed_features(spec)
+            elif self._compiled_features is not None:
+                feats = self._compiled_features(spec)  # (B, C, F, T)
+            else:
+                feats = self.model.features(spec)  # (B, C, F, T)
 
         emb = feats.mean(dim=(2, 3))
         z = self.dropout(emb)
         out: Dict[str, torch.Tensor] = {"embedding": emb}
+        if not self.training and getattr(self, "kd_embed_output", False) and hasattr(self, "kd_proj"):
+            # multihead.kd.embed_output: report the projection onto the teacher's embedding space (evaluation only).
+            out["embedding"] = self.kd_proj(emb)
         for name, head in self.heads.items():
-            out[name] = head(z)
+            if name == "species" and getattr(self, "species_pool", "mean") == "lme":
+                # Multiple-instance species head (multihead.species_pool: lme): the linear head scores every
+                # spatial position of the final feature map; the clip logit is the log-mean-exp over positions.
+                tok = self.dropout(feats.flatten(2).transpose(1, 2))  # (B, F'*T', C)
+                lg = head(tok).float()
+                out[name] = torch.logsumexp(lg, dim=1) - math.log(lg.size(1))
+                if getattr(self, "emit_species_frames", False):
+                    # Per-time-frame logits (log-mean-exp over frequency), for frame-level distillation only.
+                    nf = feats.size(2)
+                    fr = lg.view(lg.size(0), nf, feats.size(3), lg.size(-1))
+                    out["species_frames"] = torch.logsumexp(fr, dim=1) - math.log(nf)  # (B, T', C)
+            else:
+                out[name] = head(z)
+        if getattr(self, "species_pooled", None) is not None:
+            out["species_pooled"] = self.species_pooled(z)
         if self.has_proto:
-            out["proto"] = self.prototype_logits(feats.detach())
+            with rf("ph:proto_head"):
+                out["proto"] = self.prototype_logits(feats.detach())
         if self.num_sources > 0:
-            out["source"] = self.source_out(self.source_proj(z))
+            with rf("ph:source_head"):
+                out["source"] = self.source_out(self.source_proj(z))
         if recon_on:
             out["recon_pred"] = self.recon_decoder(r_taps, r_target.size(-2), r_target.size(-1))
             out["recon_target"] = r_target

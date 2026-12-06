@@ -152,7 +152,9 @@ def init_distributed(port: int = 29500, backend: str = "nccl") -> Tuple[int, int
                 backend=backend,
                 world_size=world_size,
                 rank=rank,
-                timeout=_dt.timedelta(minutes=5),
+                # Rank 0 alone writes multi-GB checkpoints to NFS while the other ranks wait in the
+                # next collective; a slow write must not trip the watchdog (AVEX_DDP_TIMEOUT_MIN).
+                timeout=_dt.timedelta(minutes=float(os.environ.get("AVEX_DDP_TIMEOUT_MIN", "5"))),
             )
             is_distributed = True
             logger.info("Distributed training initialized successfully.")

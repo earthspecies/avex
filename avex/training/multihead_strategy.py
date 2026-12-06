@@ -27,6 +27,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from avex.training.step_timing import rf
 from avex.training.training_strategies import TrainingResult, TrainingStrategy
 
 logger = logging.getLogger(__name__)
@@ -39,6 +40,8 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "ortho": 1.0,
     "source": 0.11,
     "distill": 0.0,
+    # Second species head on the mean-pooled embedding (multihead.species_pooled_head; off by default).
+    "species_pooled": 0.0,
     # Mean teacher (off by default): consistency with an EMA copy of the model, see MultiHeadSettings.
     "mt_logit": 0.0,
     "cola": 0.0,
@@ -53,6 +56,13 @@ DEFAULT_LOSS_WEIGHTS: Dict[str, float] = {
     "lifestage": 0.5,
     # Masked log-mel reconstruction through the optional decoder (multihead.recon block, see MultiHeadSettings).
     "recon": 0.0,
+    # Teacher->student distillation from a separately trained, frozen model (multihead.kd block, see
+    # MultiHeadSettings): species-logit distillation and embedding distillation. Off by default.
+    "kd_logit": 0.0,
+    "kd_embed": 0.0,
+    # Frame-level distillation (both models with species_pool lme): per-time-frame species logits of the student
+    # against the teacher's, time-pooled to the student's frame rate.
+    "kd_frame": 0.0,
 }
 # How a head treats a mix whose components are not all labelled for that head:
 #   any -> train on the labelled components' classes;  all -> mask the example.
@@ -77,6 +87,11 @@ class MultiHeadSettings:
     # uniform 1/k targets) or "bce" (independent sigmoids on the multi-hot target, the BirdSet
     # convention; summed over classes, averaged over examples).
     species_loss: str = "softmax"
+    # Loss of the optional pooled species head (output "species_pooled"): "softmax" (Perch 2.0) or "bce".
+    pooled_species_loss: str = "softmax"
+    # Student of the phase-2 self-distillation: "species" (default) or "species_pooled" (the prototype soft
+    # targets then train the head on the mean-pooled embedding, so the gradient passes through that embedding).
+    distill_target: str = "species"
     # Random gain before mixing: with probability gain_prob scale an example by U(gain_db) dB.
     gain_prob: float = 0.0
     gain_db: Tuple[float, float] = (-18.0, 6.0)
@@ -132,6 +147,26 @@ class MultiHeadSettings:
     #   recon_target - "mix": the log-mel of the (mixed) model input; "clean": of the example's own unmixed clip.
     recon_mode: str = "off"
     recon_target: str = "mix"
+    # Teacher->student distillation (loss_weights.kd_logit / kd_embed; multihead.kd block). The teacher is a finished
+    # multi-head run (any backbone, e.g. XenoMAE) with the SAME species label map, loaded frozen in eval mode from
+    # kd_run/{config.yml, kd_ckpt}. It sees exactly the student's (mixed, augmented) input ("consistent teaching").
+    #   kd_logit - species head: BCE of the student's sigmoid(logit / T) against the teacher's sigmoid(logit / T)
+    #              (softmax species loss: KL of the softmaxes, x T^2), every example, labelled or not;
+    #   kd_embed - embed "rel": KL between the rows of the batch similarity matrices (batch-centred, L2-normalised
+    #              embeddings, softmax at kd_embed_temp, diagonal excluded) -- shapes the student's own embedding;
+    #              embed "cos": 1 - cosine(kd_proj(student embedding), teacher embedding) (needs kd.proj_dim).
+    kd_run: Optional[str] = None
+    kd_ckpt: str = "final_model.pt"
+    kd_temp: float = 1.0
+    kd_embed_mode: str = "rel"
+    kd_embed_temp: float = 0.1
+    kd_compile: bool = True
+    # Speed only (multihead.sync_free, default off): no host<->GPU synchronisation inside a training step
+    # (metrics kept as GPU tensors until the log interval, masked means instead of boolean indexing).
+    sync_free: bool = False
+    # Speed only (multihead.compile_heads, default off): torch.compile the prototype head and the orthogonality
+    # loss (unfused elementwise work around large tensors; ~2x faster for those parts at 14.7k species).
+    compile_heads: bool = False
 
     @classmethod
     def from_dict(cls, cfg: Optional[Dict[str, Any]]) -> "MultiHeadSettings":
@@ -168,6 +203,10 @@ class MultiHeadSettings:
         out.species_loss = str(cfg.get("species_loss", out.species_loss))
         if out.species_loss not in ("softmax", "bce"):
             raise ValueError(f"species_loss must be 'softmax' or 'bce', got {out.species_loss!r}")
+        out.pooled_species_loss = str(cfg.get("pooled_species_loss", out.pooled_species_loss))
+        out.distill_target = str(cfg.get("distill_target", out.distill_target))
+        if out.pooled_species_loss not in ("softmax", "bce") or out.distill_target not in ("species", "species_pooled"):
+            raise ValueError("pooled_species_loss must be softmax|bce and distill_target species|species_pooled")
         gain = cfg.get("gain") or {}
         out.gain_prob = float(gain.get("prob", out.gain_prob))
         out.gain_db = tuple(gain.get("db", out.gain_db))
@@ -201,7 +240,87 @@ class MultiHeadSettings:
             out.recon_target = str(rc.get("target", "mix"))
             if out.recon_mode not in ("off", "none", "same", "separate") or out.recon_target not in ("mix", "clean"):
                 raise ValueError(f"recon.mode must be off|none|same|separate and recon.target mix|clean, got {rc}")
+        kd = cfg.get("kd") or {}
+        if kd:
+            out.kd_run = kd.get("run", out.kd_run)
+            out.kd_ckpt = str(kd.get("ckpt", out.kd_ckpt))
+            out.kd_temp = float(kd.get("temperature", out.kd_temp))
+            out.kd_embed_mode = str(kd.get("embed", out.kd_embed_mode))
+            out.kd_embed_temp = float(kd.get("embed_temp", out.kd_embed_temp))
+            out.kd_compile = bool(kd.get("compile", out.kd_compile))
+            if out.kd_embed_mode not in ("rel", "cos"):
+                raise ValueError(f"kd.embed must be rel|cos, got {out.kd_embed_mode!r}")
+        out.sync_free = bool(cfg.get("sync_free", out.sync_free))
+        out.compile_heads = bool(cfg.get("compile_heads", out.compile_heads))
+        kd_on = any(out.loss_weights.get(k, 0) for k in ("kd_logit", "kd_embed", "kd_frame"))
+        if kd_on and not out.kd_run:
+            raise ValueError("loss_weights.kd_logit / kd_embed need multihead.kd.run (the teacher's run directory)")
         return out
+
+
+def load_kd_teacher(run_dir: str, ckpt: str, device: torch.device, compile_encoder: bool = True) -> nn.Module:
+    """Build a finished multi-head run's model from its saved config and load its weights, frozen, in eval mode.
+
+    The training-only parts (source head, prototype head) are not built.
+
+    Returns
+    -------
+    nn.Module
+        The teacher model.
+
+    Raises
+    ------
+    RuntimeError
+        If the checkpoint does not cover the teacher's encoder and heads.
+    """
+    import yaml
+
+    import avex.data.multihead_targets  # noqa: F401 - registers the transform named in the saved data config
+    from avex.configs import RunConfig
+    from avex.models.get_model import get_model
+
+    run_dir = os.path.expanduser(run_dir)
+    if not os.path.exists(os.path.join(run_dir, "config.yml")):  # a run's parent dir: take the latest run
+        subs = sorted(d for d in os.listdir(run_dir) if os.path.exists(os.path.join(run_dir, d, "config.yml")))
+        run_dir = os.path.join(run_dir, subs[-1])
+    raw = yaml.safe_load(open(os.path.join(run_dir, "config.yml")))
+    raw["model_spec"]["device"] = "cuda"
+    raw["model_spec"]["pretrained"] = False
+    mh = raw["model_spec"].setdefault("extra_config", {}).setdefault("multihead", {})
+    mh.update(compile_backbone=bool(compile_encoder), num_sources=0, num_prototypes=0, source_head=False)
+    mh.pop("kd", None)
+    mh.pop("recon", None)
+    mh.pop("cola", None)
+    cfg = RunConfig.model_validate(raw)
+    teacher = get_model(cfg.model_spec, num_classes=int((mh.get("head_sizes") or {}).get("species", 1)))
+    state = torch.load(os.path.join(run_dir, ckpt), map_location="cpu", weights_only=False)
+    state = state.get("model_state_dict", state)
+    state = {k.removeprefix("module.").removeprefix("_orig_mod."): v for k, v in state.items()}
+    res = teacher.load_state_dict(state, strict=False)
+    if res.missing_keys:
+        raise RuntimeError(f"KD teacher {run_dir}/{ckpt}: missing keys {res.missing_keys[:10]}")
+    teacher.to(device).eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+    logger.info(
+        "KD teacher loaded from %s/%s: %s, heads %s, %.1fM parameters",
+        run_dir, ckpt, type(teacher).__module__, getattr(teacher, "head_sizes", {}),
+        sum(p.numel() for p in teacher.parameters()) / 1e6,
+    )
+    return teacher
+
+
+_COMPILED_HEAD_FNS = ("prototype_logits", "orthogonality_loss")
+
+
+def compile_head_fns(core: nn.Module) -> None:
+    """Replace the model's prototype head and orthogonality loss by torch.compile'd versions (instance attributes:
+    the module tree, state_dict and the class methods are unchanged)."""
+    for name in _COMPILED_HEAD_FNS:
+        fn = getattr(core, name, None)
+        if fn is not None and name not in core.__dict__:
+            object.__setattr__(core, name, torch.compile(fn))
+    logger.info("multihead.compile_heads: compiled %s", [n for n in _COMPILED_HEAD_FNS if n in core.__dict__])
 
 
 def sample_mixup(
@@ -211,8 +330,13 @@ def sample_mixup(
     beta: float,
     omega: float,
     device: torch.device,
+    nosync: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sample multi-signal mixup components.
+
+    ``nosync`` draws exactly the same random numbers (same generators, same order) but moves the CPU draws to
+    the GPU through pinned memory without blocking, and skips the distributions' argument validation, so the
+    host does not wait for the GPU.
 
     Returns
     -------
@@ -226,17 +350,39 @@ def sample_mixup(
         [torch.arange(batch_size, device=device)] + [torch.randperm(batch_size, device=device) for _ in range(n)],
         dim=1,
     )
+    def _dev(t: torch.Tensor) -> torch.Tensor:
+        if nosync and device.type == "cuda" and t.device.type == "cpu":
+            return t.pin_memory().to(device, non_blocking=True)
+        return t.to(device)
+
     if n > 0:
-        p = torch.distributions.Beta(alpha, beta).sample((batch_size,)).to(device)
-        n_extra = torch.distributions.Binomial(n, p).sample().long()
+        p = _dev(torch.distributions.Beta(alpha, beta).sample((batch_size,)))
+        if nosync:
+            # total_count as a device tensor: a Python int would be copied from pageable memory (a stream sync).
+            count = torch.full_like(p, float(n))
+            n_extra = torch.distributions.Binomial(count, p, validate_args=False).sample().long()
+        else:
+            n_extra = torch.distributions.Binomial(n, p).sample().long()
     else:
         n_extra = torch.zeros(batch_size, dtype=torch.long, device=device)
     active = torch.arange(k, device=device).unsqueeze(0) <= n_extra.unsqueeze(1)
-    gamma = torch.distributions.Gamma(omega, 1.0).sample((batch_size, k)).to(device).clamp_min(1e-6)
+    gamma = _dev(torch.distributions.Gamma(omega, 1.0).sample((batch_size, k))).clamp_min(1e-6)
     w = gamma * active
     w = w / w.sum(dim=1, keepdim=True)
     w = w / w.pow(2).sum(dim=1, keepdim=True).sqrt()
     return idx, active, w
+
+
+def _masked_mean(x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Mean of ``x`` over ``mask`` without a host sync (0, with a zero gradient, when the mask is empty).
+
+    Returns
+    -------
+    torch.Tensor
+        Scalar.
+    """
+    m = mask.to(x.dtype)
+    return (x * m).sum() / m.sum().clamp_min(1.0)
 
 
 def _sample_valid(comp_valid: torch.Tensor, active: torch.Tensor, rule: str) -> torch.Tensor:
@@ -258,8 +404,11 @@ def index_set_ce(
     comp_valid: torch.Tensor,
     active: torch.Tensor,
     rule: str,
+    nosync: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Softmax CE with uniform targets over each example's set of class indices.
+
+    ``nosync`` computes the same masked means without host synchronisation (no ``.any()`` / boolean indexing).
 
     Parameters
     ----------
@@ -281,6 +430,15 @@ def index_set_ce(
         accuracy over valid examples (prediction in the target set).
     """
     valid = _sample_valid(comp_valid, active, rule)
+    if nosync:
+        logp = F.log_softmax(logits.float(), dim=1)
+        safe = targets.clamp_min(0)
+        picked = logp.gather(1, safe) * comp_valid
+        per_ex = -picked.sum(dim=1) / comp_valid.sum(dim=1).clamp_min(1)
+        with torch.no_grad():
+            pred = logits.argmax(dim=1, keepdim=True)
+            hit = ((pred == safe) & comp_valid).any(dim=1)
+        return _masked_mean(per_ex, valid), valid, _masked_mean(hit.float(), valid)
     if not valid.any():
         return logits.sum() * 0.0, valid, logits.new_zeros(())
     logp = F.log_softmax(logits.float(), dim=1)
@@ -310,6 +468,7 @@ def index_set_bce(
     soft_neg_weight: float = 1.0,
     asl_gamma_neg: float = 0.0,
     asl_margin: float = 0.05,
+    nosync: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sigmoid BCE against the multi-hot set of each example's class indices.
 
@@ -341,7 +500,7 @@ def index_set_bce(
         valid = valid | negative
     if soft_valid is not None:
         valid = valid | soft_valid
-    if not valid.any():
+    if not nosync and not valid.any():
         return logits.sum() * 0.0, valid, logits.new_zeros(())
     safe = targets.clamp_min(0)
     multihot = torch.zeros_like(logits, dtype=torch.float32).scatter_reduce(
@@ -371,6 +530,11 @@ def index_set_bce(
         w_neg = torch.where(down, torch.full_like(per_cls, soft_neg_weight), torch.ones_like(per_cls))
         weight = w_neg if weight is None else weight * w_neg
     per_ex = (per_cls * weight).sum(dim=1) if weight is not None else per_cls.sum(dim=1)
+    if nosync:
+        with torch.no_grad():
+            pred = logits.argmax(dim=1, keepdim=True)
+            hit = ((pred == safe) & comp_valid).any(dim=1)
+        return _masked_mean(per_ex, valid), labelled, _masked_mean(hit.float(), labelled)
     loss = per_ex[valid].mean()
     with torch.no_grad():
         pred = logits.argmax(dim=1, keepdim=True)
@@ -383,6 +547,7 @@ def multihot_ce(
     logits: torch.Tensor,
     multihot: torch.Tensor,
     valid: torch.Tensor,
+    nosync: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Softmax CE with uniform targets over a multi-hot target.
 
@@ -392,6 +557,12 @@ def multihot_ce(
         Mean loss over valid examples (0 with grad if none) and top-1 accuracy.
     """
     valid = valid & (multihot.sum(dim=1) > 0)
+    if nosync:
+        logp = F.log_softmax(logits.float(), dim=1)
+        per_ex = -(logp * multihot).sum(dim=1) / multihot.sum(dim=1).clamp_min(1)
+        with torch.no_grad():
+            hit = multihot.gather(1, logits.argmax(dim=1, keepdim=True)).squeeze(1) > 0
+        return _masked_mean(per_ex, valid), _masked_mean(hit.float(), valid)
     if not valid.any():
         return logits.sum() * 0.0, logits.new_zeros(())
     logp = F.log_softmax(logits.float(), dim=1)
@@ -499,11 +670,13 @@ class MultiHeadStrategy(TrainingStrategy):
         if teacher is None:
             # The compiled backbone callable lives outside the module tree and cannot be copied.
             compiled = core.__dict__.pop("_compiled_features", None)
+            heads = {k: core.__dict__.pop(k) for k in _COMPILED_HEAD_FNS if k in core.__dict__}
             try:
                 teacher = copy.deepcopy(core)
             finally:
                 if compiled is not None:
                     core.__dict__["_compiled_features"] = compiled
+                core.__dict__.update(heads)
             teacher.__dict__["_compiled_features"] = None
             teacher.eval()
             for p in teacher.parameters():
@@ -531,6 +704,9 @@ class MultiHeadStrategy(TrainingStrategy):
         bsz = wav.size(0)
         device = wav.device
         core = model.module if hasattr(model, "module") else model
+        if getattr(s, "compile_heads", False) and not getattr(self, "_heads_compiled", False):
+            compile_head_fns(core)
+            self._heads_compiled = True
 
         # ---------------- mixup ---------------- #
         n_mix = s.mixup_n if model.training else 0
@@ -538,7 +714,9 @@ class MultiHeadStrategy(TrainingStrategy):
             self._train_steps = getattr(self, "_train_steps", 0) + 1
             if s.mixup_off_after_step is not None and self._train_steps > s.mixup_off_after_step:
                 n_mix = 0
-        idx, active, mix_w = sample_mixup(bsz, n_mix, s.mixup_alpha, s.mixup_beta, s.mixup_omega, device)
+        idx, active, mix_w = sample_mixup(
+            bsz, n_mix, s.mixup_alpha, s.mixup_beta, s.mixup_omega, device, nosync=bool(getattr(s, "sync_free", False))
+        )
         if model.training and s.gain_prob > 0:
             g_db = torch.empty(bsz, 1, device=device).uniform_(float(s.gain_db[0]), float(s.gain_db[1]))
             apply = torch.rand(bsz, 1, device=device) < s.gain_prob
@@ -552,26 +730,37 @@ class MultiHeadStrategy(TrainingStrategy):
             with torch.no_grad():
                 self._teacher_forward(core, wav, run=False)
         if n_mix > 0:
-            mixed = torch.zeros_like(wav)
-            for k in range(idx.size(1)):
-                mixed = mixed + mix_w[:, k : k + 1] * wav[idx[:, k]]
-            wav = mixed
+            with rf("ph:mixup"):
+                mixed = torch.zeros_like(wav)
+                for k in range(idx.size(1)):
+                    mixed = mixed + mix_w[:, k : k + 1] * wav[idx[:, k]]
+                wav = mixed
 
         recon_mode = getattr(s, "recon_mode", "off") if model.training and hasattr(core, "recon_decoder") else "off"
         recon_kw = {}
         if recon_mode in ("same", "none") and getattr(s, "recon_target", "mix") == "clean":
             recon_kw["recon_target_wav"] = clean_wav
-        out = model(wav, padding_mask=batch.get("padding_mask"), **recon_kw)
+        if model.training and w.get("kd_frame", 0) != 0:
+            core.emit_species_frames = True  # per-frame lme species logits for frame-level distillation
+        with rf("ph:model_forward"):
+            out = model(wav, padding_mask=batch.get("padding_mask"), **recon_kw)
 
         total = wav.new_zeros(())
-        metrics: Dict[str, float] = {"mix_n": active.sum(dim=1).float().mean().item()}
+        # multihead.sync_free: metrics stay on the GPU as tensors (read once per log interval by the metrics
+        # tracker) and the losses use sync-free masked means, so the host never waits for the GPU mid-step.
+        nosync = bool(getattr(s, "sync_free", False))
+
+        def _m(x: torch.Tensor) -> Any:  # noqa: ANN401
+            return x.detach() if nosync else float(x)
+
+        metrics: Dict[str, float] = {"mix_n": _m(active.sum(dim=1).float().mean())}
 
         def add(name: str, loss: torch.Tensor, weight_key: Optional[str] = None) -> None:
             nonlocal total
             weight = w[weight_key or name]
             if weight != 0:
                 total = total + weight * loss
-            metrics[f"loss_{name}"] = float(loss.detach())
+            metrics[f"loss_{name}"] = _m(loss.detach())
 
         species_acc = 0.0
         species_valid = torch.zeros(bsz, dtype=torch.bool, device=device)
@@ -590,6 +779,11 @@ class MultiHeadStrategy(TrainingStrategy):
                 # Pseudolabelled crops carry a SET of species per example (the species detected
                 # inside the crop); flatten (component, set-slot) into one target axis.
                 sets = batch["mh_species_set"][idx]  # (B, K, S)
+                tgt = sets.flatten(1)
+                head_active = active.repeat_interleave(sets.size(2), dim=1)
+            elif head == "fine" and "mh_fine_set" in batch:
+                # time-local fine targets: the fine classes of the labelled events inside the crop
+                sets = batch["mh_fine_set"][idx]  # (B, K, S)
                 tgt = sets.flatten(1)
                 head_active = active.repeat_interleave(sets.size(2), dim=1)
             else:
@@ -621,23 +815,39 @@ class MultiHeadStrategy(TrainingStrategy):
                     neg_kw["soft_neg_weight"] = float(s.ss_neg_weight)
             if use_bce and getattr(s, "asl_gamma_neg", 0.0) > 0:
                 neg_kw = {**neg_kw, "asl_gamma_neg": float(s.asl_gamma_neg), "asl_margin": float(s.asl_margin)}
-            loss, valid, acc = set_loss(out[head], tgt, comp_valid, head_active, s.mix_rules[head], **neg_kw)
+            with rf(f"ph:loss_{head}"):
+                if nosync:
+                    neg_kw["nosync"] = True
+                loss, valid, acc = set_loss(out[head], tgt, comp_valid, head_active, s.mix_rules[head], **neg_kw)
             add(head, loss)
             if head == "species":
                 sp_loss, sp_tgt, sp_valid, sp_soft = loss.detach(), tgt, comp_valid, neg_kw.get("soft")
-            metrics[f"acc_{head}"] = float(acc)
-            metrics[f"frac_{head}"] = valid.float().mean().item()
+            metrics[f"acc_{head}"] = _m(acc)
+            metrics[f"frac_{head}"] = _m(valid.float().mean())
             if head == "species" and model.training and os.environ.get("AVEX_ADAPT_FILE"):
                 self._update_difficulty(out[head], tgt, comp_valid)
             if head == "species":
-                species_acc = float(acc)
+                species_acc = _m(acc)
                 species_valid = valid
                 if "proto" in out:
-                    p_loss, _, p_acc = set_loss(
-                        out["proto"], tgt, comp_valid, head_active, s.mix_rules["proto"], **neg_kw
-                    )
+                    with rf("ph:loss_proto"):
+                        p_loss, _, p_acc = set_loss(
+                            out["proto"], tgt, comp_valid, head_active, s.mix_rules["proto"], **neg_kw
+                        )
                     add("proto", p_loss)
-                    metrics["acc_proto"] = float(p_acc)
+                    metrics["acc_proto"] = _m(p_acc)
+                if "species_pooled" in out and w.get("species_pooled", 0) != 0:
+                    # same targets, through the mean-pooled embedding
+                    if getattr(s, "pooled_species_loss", "softmax") == "bce" and use_bce:
+                        pl_loss, _, pl_acc = index_set_bce(
+                            out["species_pooled"], tgt, comp_valid, head_active, s.mix_rules["species"], **neg_kw
+                        )
+                    else:
+                        pl_loss, _, pl_acc = index_set_ce(
+                            out["species_pooled"], tgt, comp_valid, head_active, s.mix_rules["species"], nosync=nosync
+                        )
+                    add("species_pooled", pl_loss)
+                    metrics["acc_species_pooled"] = _m(pl_acc)
 
         # ---------------- multi-hot heads ---------------- #
         for head, key in (("audioset", "mh_audioset"), ("calltype", "mh_calltype")):
@@ -646,10 +856,10 @@ class MultiHeadStrategy(TrainingStrategy):
             comp_mh = batch[key][idx] * active.unsqueeze(-1)  # (B, K, C)
             comp_valid = active & (batch[key].sum(dim=1) > 0)[idx]
             valid = _sample_valid(comp_valid, active, s.mix_rules[head])
-            loss, acc = multihot_ce(out[head], comp_mh.amax(dim=1), valid)
+            loss, acc = multihot_ce(out[head], comp_mh.amax(dim=1), valid, nosync=nosync)
             add(head, loss)
-            metrics[f"acc_{head}"] = float(acc)
-            metrics[f"frac_{head}"] = valid.float().mean().item()
+            metrics[f"acc_{head}"] = _m(acc)
+            metrics[f"frac_{head}"] = _m(valid.float().mean())
 
         # ---------------- prototype orthogonality ---------------- #
         if "proto" in out and w["ortho"] != 0:
@@ -658,7 +868,8 @@ class MultiHeadStrategy(TrainingStrategy):
         # ---------------- self-distillation (phase 2) ---------------- #
         if w["distill"] != 0 and "proto" in out and "species" in out and species_valid.any():
             teacher = F.softmax(out["proto"].detach().float(), dim=1)
-            logp = F.log_softmax(out["species"].float(), dim=1)
+            student = getattr(s, "distill_target", "species")
+            logp = F.log_softmax(out[student if student in out else "species"].float(), dim=1)
             add("distill", -(teacher * logp).sum(dim=1)[species_valid].mean())
 
         # ---------------- KoLeo ---------------- #
@@ -735,7 +946,70 @@ class MultiHeadStrategy(TrainingStrategy):
                 total = total + ramp * w["mt_embed"] * mt.mean()
                 metrics["loss_mt_embed"] = float(mt.mean().detach())
 
-        if not torch.isfinite(total):
+        # ---------------- teacher -> student distillation ---------------- #
+        kd_w_logit, kd_w_embed, kd_w_frame = w.get("kd_logit", 0), w.get("kd_embed", 0), w.get("kd_frame", 0)
+        if model.training and (kd_w_logit != 0 or kd_w_embed != 0 or kd_w_frame != 0):
+            kd_teacher = getattr(self, "_kd_model", None)
+            if kd_teacher is None:
+                kd_teacher = load_kd_teacher(s.kd_run, s.kd_ckpt, device, getattr(s, "kd_compile", True))
+                self._kd_model = kd_teacher
+                if kd_w_frame != 0:
+                    kd_teacher.emit_species_frames = True
+            with torch.no_grad(), torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                kd_out = kd_teacher(wav)
+            if kd_w_logit != 0 and "species" in out and "species" in kd_out:
+                temp = float(getattr(s, "kd_temp", 1.0))
+                t_lg = kd_out["species"].float() / temp
+                s_lg = out["species"].float() / temp
+                if t_lg.size(1) != s_lg.size(1):
+                    raise RuntimeError(f"KD teacher has {t_lg.size(1)} species, student {s_lg.size(1)}")
+                if s.species_loss == "bce":
+                    kd_l = F.binary_cross_entropy_with_logits(s_lg, torch.sigmoid(t_lg), reduction="none").sum(1)
+                else:
+                    kd_l = (temp**2) * F.kl_div(
+                        F.log_softmax(s_lg, dim=1), F.log_softmax(t_lg, dim=1), log_target=True, reduction="none"
+                    ).sum(1)
+                total = total + kd_w_logit * kd_l.mean()
+                metrics["loss_kd_logit"] = float(kd_l.mean().detach())
+                with torch.no_grad():
+                    metrics["kd_top1_agree"] = float((s_lg.argmax(1) == t_lg.argmax(1)).float().mean())
+            if kd_w_frame != 0 and "species_frames" in out and "species_frames" in kd_out:
+                temp = float(getattr(s, "kd_temp", 1.0))
+                sf = out["species_frames"].float() / temp  # (B, Ts, C)
+                tf = kd_out["species_frames"].float() / temp  # (B, Tt, C)
+                if tf.size(1) != sf.size(1):
+                    tf = F.adaptive_avg_pool1d(tf.transpose(1, 2), sf.size(1)).transpose(1, 2)
+                kd_f = F.binary_cross_entropy_with_logits(sf, torch.sigmoid(tf), reduction="none").sum(2).mean()
+                total = total + kd_w_frame * kd_f
+                metrics["loss_kd_frame"] = float(kd_f.detach())
+            if kd_w_embed != 0 and "embedding" in kd_out:
+                t_emb = kd_out["embedding"].float()
+                s_emb = out["embedding"].float()
+                if getattr(s, "kd_embed_mode", "rel") == "cos":
+                    kd_e = 1.0 - F.cosine_similarity(core.kd_proj(s_emb), t_emb, dim=1)
+                    kd_e = kd_e.mean()
+                elif bsz > 2:
+                    tau = float(getattr(s, "kd_embed_temp", 0.1))
+                    zt = F.normalize(t_emb - t_emb.mean(0, keepdim=True), dim=1)
+                    zs = F.normalize(s_emb - s_emb.mean(0, keepdim=True), dim=1)
+                    eye = torch.eye(bsz, device=device, dtype=torch.bool)
+                    st = (zt @ zt.T / tau).masked_fill(eye, -1e4)
+                    ss_ = (zs @ zs.T / tau).masked_fill(eye, -1e4)
+                    kd_e = F.kl_div(
+                        F.log_softmax(ss_, dim=1), F.log_softmax(st, dim=1), log_target=True, reduction="batchmean"
+                    )
+                else:
+                    kd_e = s_emb.sum() * 0.0
+                total = total + kd_w_embed * kd_e
+                metrics["loss_kd_embed"] = float(kd_e.detach())
+
+        # XenoMAE auxiliary MAE reconstruction (multihead.xenomae.mae_aux): the model returns the already
+        # weighted loss in training; absent otherwise.
+        if model.training and "mae_loss" in out:
+            total = total + out["mae_loss"]
+            metrics["loss_mae"] = _m(out["mae_loss_raw"].detach())
+
+        if not nosync and not torch.isfinite(total):
             logger.warning("Non-finite multi-head loss: %s", metrics)
 
         self.additional_metrics = metrics

@@ -8,7 +8,8 @@
 #SBATCH --mem=200G
 #SBATCH --output="/home/%u/logs/%A_perch2_phase1.log"
 #SBATCH --job-name="perch2-phase1"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
+#SBATCH --time=47:00:00
 
 cd ~/avex
 # Per-job bytecode cache: right after an edit NFS can still report the old mtime, and Python

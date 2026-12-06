@@ -1,0 +1,91 @@
+dataset_config: configs/data_configs/benchmark_id_repertoire_probe.yml
+training_params:
+  train_epochs: 300
+  lr: 0.001
+  batch_size: 32
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: false
+experiments:
+- run_name: nlm32khz_lc_meanpool
+  run_config: configs/run_configs/32kHz/beats_naturelm_32khz.yml
+  pretrained: false
+  checkpoint_path: /home/david_earthspecies_org/esp-data-dev/esp-research/projects/NatureLM-audio-v1.5/ckpt/stage_2.5_v3_lc_qwen35_32khz_v0.00/120000/model/audio_encoder/beats.pt
+  probe_config:
+    probe_type: linear
+    target_layers:
+    - backbone
+    aggregation: mean
+    input_processing: pooled
+    freeze_backbone: true
+    online_training: false
+- run_name: nlm32khz_lc_concat
+  run_config: configs/run_configs/32kHz/beats_naturelm_32khz.yml
+  pretrained: false
+  checkpoint_path: /home/david_earthspecies_org/esp-data-dev/esp-research/projects/NatureLM-audio-v1.5/ckpt/stage_2.5_v3_lc_qwen35_32khz_v0.00/120000/model/audio_encoder/beats.pt
+  probe_config:
+    probe_type: linear
+    target_layers:
+    - backbone
+    aggregation: none
+    input_processing: flatten
+    freeze_backbone: true
+    online_training: false
+- run_name: sl_beats_all_meanpool
+  run_config: configs/run_configs/pretrained/beats_ft_noaug.yml
+  pretrained: false
+  checkpoint_path: gs://representation-learning/models/sl_beats_all.pt
+  probe_config:
+    probe_type: linear
+    target_layers:
+    - backbone
+    aggregation: mean
+    input_processing: pooled
+    freeze_backbone: true
+    online_training: false
+- run_name: sl_beats_all_concat
+  run_config: configs/run_configs/pretrained/beats_ft_noaug.yml
+  pretrained: false
+  checkpoint_path: gs://representation-learning/models/sl_beats_all.pt
+  probe_config:
+    probe_type: linear
+    target_layers:
+    - backbone
+    aggregation: none
+    input_processing: flatten
+    freeze_backbone: true
+    online_training: false
+- run_name: nlm16khz_meanpool
+  run_config: configs/run_configs/pretrained/beats_naturelm_noaug.yml
+  pretrained: false
+  checkpoint_path: hf://EarthSpeciesProject/esp-aves2-naturelm-audio-v1-beats/esp-aves2-naturelm-audio-v1-beats.safetensors
+  probe_config:
+    probe_type: linear
+    target_layers:
+    - backbone
+    aggregation: mean
+    input_processing: pooled
+    freeze_backbone: true
+    online_training: false
+- run_name: nlm16khz_concat
+  run_config: configs/run_configs/pretrained/beats_naturelm_noaug.yml
+  pretrained: false
+  checkpoint_path: hf://EarthSpeciesProject/esp-aves2-naturelm-audio-v1-beats/esp-aves2-naturelm-audio-v1-beats.safetensors
+  probe_config:
+    probe_type: linear
+    target_layers:
+    - backbone
+    aggregation: none
+    input_processing: flatten
+    freeze_backbone: true
+    online_training: false
+save_dir: evaluation_results/probe_repertoire
+results_csv_path: evaluation_results/probe_repertoire/results.csv
+device: cuda
+seed: 42
+num_workers: 8
+eval_modes:
+- probe
+offline_embeddings:
+  overwrite_embeddings: true
+  probe_storage_aggregation: none

@@ -9,7 +9,7 @@
 #SBATCH --time=24:00:00
 #SBATCH --output="/home/%u/logs/%j_perch2_offload.log"
 #SBATCH --job-name="perch2-offload"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
 PREFIX=${GCS_PREFIX:-gs://foundation-models/perch2-recreation}
 cd ~/avex/runs/perch2
 moved=0; bytes=0; failed=0

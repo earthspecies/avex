@@ -47,9 +47,21 @@ it is on disk at that moment, while the main process holds objects built from th
 
 ## Cluster facts
 
-- H100 nodes' NVIDIA driver supports CUDA 12.x only; the locked torch 2.11 wheel is the CUDA 13
-  build. H100 jobs must reinstall the cu126 builds (see `jobs/perch2/train_perch2_multihead_phase1.sh`).
-  The A100 node runs the locked build as is.
+- Since 2026-12-03 there is ONE H100 node (slurm-8x-h100-1; h100-2 is gone) with three partitions:
+  - `h100-short`: max 4h, max 2 GPUs per person, front of the queue, 2 GPUs always kept free for it.
+    Use for evaluations and quick checks.
+  - `h100-80`: normal training, max 48h, max 6 GPUs in total across the group (QOSGrpGRES when
+    full), never interrupted.
+  - `h100-low`: no time limit, idle GPUs only; preempted (SIGTERM, 5 min to save) and requeued when
+    short/80 need the GPUs. Needs `--requeue --open-mode=append` and a script that resumes from its
+    last checkpoint (our training scripts do not auto-resume yet).
+  - Whole node (8 GPUs): ask in #ask-eng for a booked window.
+- `--time` is REQUIRED on h100-short and h100-80 (`--time=4` means 4 minutes; use `HH:MM:SS` or
+  `D-HH:MM:SS`). At the time limit a job gets SIGTERM and only 30 s; `--signal=USR1@300` gives a
+  5-minute warning.
+- The `naturelm` QOS is gone: use `--qos=normal` (or omit `--qos`).
+- H100 driver is now 580 (CUDA 13.0): the locked torch 2.11 wheel works as is. The cu126 reinstall
+  in the H100 job scripts is no longer required but still works. The A100 node runs the locked build as is.
 - H100 nodes give 24 CPUs per GPU.
 - More eval/data pitfalls: `GOTCHAS.md`.
 
@@ -68,3 +80,7 @@ it is on disk at that moment, while the main process holds objects built from th
 - Do not `scancel` a job and submit its replacement to the same node in one command: the
   cancelled job's cleanup removed the new job's `/dev/shm` semaphores and its DataLoader workers
   died with `SemLock._rebuild ... FileNotFoundError` (2026-11-26). Cancel, wait ~1 minute, submit.
+- Do NOT submit with `sbatch --export=ALL,VAR=...`: such a job start opens a login session on the node, and when it
+  closes logind (RemoveIPC) deletes every /dev/shm object the user owns there, killing the DataLoader workers of the
+  user's other running jobs (2026-12-04: job 110530's start killed a 6-GPU training run). Pass variables in the
+  caller's environment instead: `VAR=1 CONFIG=... sbatch ...` (plain sbatch forwards the environment).

@@ -652,6 +652,13 @@ class Collater:
         if getattr(self, "ss_store", None) and getattr(self, "ss_prob", 0.0) and audios:
             audios, ss_soft = self._inject_soundscapes(audios, batch, species_sets, target_seconds)
 
+        # Time-local fine targets (data option ``fine_event_path``); ``getattr`` as above.
+        fine_sets = None
+        if getattr(self, "fine_event_sets", False) and self.pseudo_crop_prob is not None and species_sets:
+            fine_sets = [
+                self._fine_crop_set(item, ids, target_seconds) for item, ids in zip(batch, species_sets, strict=False)
+            ]
+
         # ------------------------------------
         # Stack into tensors (audio + mask)
         # ------------------------------------
@@ -726,6 +733,13 @@ class Collater:
                     if ids:
                         sets[i, : len(ids)] = torch.tensor(ids[:width], dtype=torch.long)
                 out["mh_species_set"] = sets
+            if fine_sets is not None:
+                width = max([1] + [len(f) for f in fine_sets])
+                fsets = torch.full((len(batch), width), -1, dtype=torch.long)
+                for i, ids in enumerate(fine_sets):
+                    if ids:
+                        fsets[i, : len(ids)] = torch.tensor(ids, dtype=torch.long)
+                out["mh_fine_set"] = fsets
             if ss_soft is not None:
                 out["mh_soft"], out["mh_soft_only"] = ss_soft
         return out
@@ -757,6 +771,16 @@ class Collater:
             The waveforms, and ``(soft, soft_only)``: soft targets (B, C) and a flag (B,) for
             replaced items (None if the batch length is neither 5 s nor 10 s).
         """
+        # GCS-backed window stores (meta.json format "pam_gcs_windows_v1", e.g. pseudolabelled PAM soundscapes) are read
+        # by avex/data/pam_store.py; NFS stores keep the code below. Any failure of the check keeps the old path.
+        try:
+            from avex.data import pam_store as _pam_store
+
+            _remote = _pam_store.is_remote_store(self.ss_store)
+        except Exception:  # noqa: BLE001
+            _remote = False
+        if _remote:
+            return _pam_store.inject(self, audios, batch, species_sets, target_seconds)
         half = 5 * self.sr
         total = audios[0].size(-1)
         if total not in (half, 2 * half):
@@ -888,6 +912,8 @@ class Collater:
                 hi = max(lo, min(centre, n - target_len))
                 start = random.randint(lo, hi)
             wav = wav[..., start : start + target_len]
+        # crop start in recording time (time-local fine targets, ``_fine_crop_set``)
+        item["_mh_crop_t0"] = seg_start + start / self.sr
 
         if len(begins) == 0:
             return wav, ([primary] if primary >= 0 else []), []
@@ -909,6 +935,41 @@ class Collater:
             for b, e, sp in zip(begins[inside].tolist(), ends[inside].tolist(), species[inside].tolist(), strict=True)
         ]
         return wav, out + extras[: self.pseudo_max_extra], events
+
+    def _fine_crop_set(self, item: dict[str, Any], species_set: list[int], target_seconds: int) -> list[int]:
+        """Fine classes of a pseudolabel-guided crop (time-local fine targets).
+
+        The crop gets the fine classes of the labelled events (``mh_fev_*``) that overlap it,
+        longest overlap first (at most ``1 + pseudo_max_extra``). Without such an event it falls
+        back to the recording-level ``mh_fine``. Nothing (masked) when the crop lost the
+        recording's species (detected elsewhere but not in the crop, no-call, replaced item).
+
+        Returns
+        -------
+        list[int]
+            Fine class ids (empty = no fine target).
+        """
+        primary = item.get("mh_species", -1)
+        primary = -1 if primary is None else int(primary)
+        if primary < 0 or primary not in species_set:
+            return []
+        begins = item.get("mh_fev_begin")
+        if begins is not None and len(begins):
+            t0 = item.get("_mh_crop_t0")
+            t0 = float(item.get("mh_seg_start") or 0.0) if t0 is None else float(t0)
+            t1 = t0 + target_seconds
+            b = np.asarray(begins, dtype=np.float64)
+            e = np.asarray(item.get("mh_fev_end"), dtype=np.float64)
+            f = np.asarray(item.get("mh_fev_fine"), dtype=np.int64)
+            overlap = np.minimum(e, t1) - np.maximum(b, t0)
+            inside = overlap >= np.minimum(self.pseudo_min_overlap, e - b)
+            if inside.any():
+                dur: dict[int, float] = {}
+                for c, o in zip(f[inside].tolist(), overlap[inside].tolist(), strict=True):
+                    dur[c] = dur.get(c, 0.0) + o
+                return sorted(dur, key=lambda c: -dur[c])[: 1 + self.pseudo_max_extra]
+        fine = item.get("mh_fine", -1)
+        return [int(fine)] if fine is not None and int(fine) >= 0 else []
 
     def _compose_scenes(
         self,
@@ -1387,6 +1448,10 @@ def build_dataloaders(
     if audio_extra.get("train_repeats") and not is_evaluation_context:
         ds_train.repeat = int(audio_extra["train_repeats"])
         logger.info("Train dataset repeated x%d per loader epoch (%d items)", ds_train.repeat, len(ds_train))
+        # The DistributedSampler above fixed its size from the un-repeated length; rebuild it for the repeated one
+        # (otherwise DDP fails with "Number of indices ... does not match total_size ...").
+        if train_sampler is not None:
+            train_sampler = DistributedSampler(ds_train)
 
     # Crop-on-read for the TRAIN dataset (audio_config.extra_config.read_segment_seconds):
     # read one window per recording instead of the whole file.
@@ -1449,6 +1514,8 @@ def build_dataloaders(
     # Recordist-listed background species are only collated when the loss uses them.
     _mh_cfg = (cfg.model_spec.extra_config or {}).get("multihead") or {}
     collate_fn_train.emit_bg_listed = ((_mh_cfg.get("bg_listed") or {}).get("mode", "none")) != "none"
+    # Time-local fine targets: on when the data config joined labelled fine events (fine_event_path).
+    collate_fn_train.fine_event_sets = bool(multihead_meta and multihead_meta.get("has_fine_events"))
     collate_fn_eval = Collater(
         audio_max_length_seconds=cfg.model_spec.audio_config.target_length_seconds,
         sr=cfg.model_spec.audio_config.sample_rate,

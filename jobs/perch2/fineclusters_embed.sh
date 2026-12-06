@@ -10,7 +10,8 @@
 #SBATCH --mem=150G
 #SBATCH --output="/home/%u/logs/%A_fineclusters_embed.log"
 #SBATCH --job-name="fineclusters-embed"
-#SBATCH --qos=naturelm
+#SBATCH --qos=normal
+#SBATCH --time=47:00:00
 
 cd ~/avex
 export PYTHONPYCACHEPREFIX=/scratch/$USER/pycache/$SLURM_JOB_ID

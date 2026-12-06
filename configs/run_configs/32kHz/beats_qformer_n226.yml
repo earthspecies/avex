@@ -1,0 +1,40 @@
+---
+# NatureLM-audio v1.5 merge n226 BEATs -> AudioQformer cascade (4096-d), run config.
+# The encoder self-loads BEATs + AudioQformer from init_config.naturelm_ckpt_dir, so the
+# eval experiment must NOT set checkpoint_path. Feed 32 kHz audio (the BEATs 32 kHz trick).
+model_spec:
+  name: beats_qformer
+  pretrained: false
+  device: cuda
+  init_config:
+    naturelm_ckpt_dir: /home/david_earthspecies_org/esp-data-dev/esp-research/projects/NatureLM-audio-v1.5/ckpt/merge_sweep/n226_a0.85_b0.6
+    encoder_name: naturelm_qformer_220k_32khz
+  audio_config:
+    sample_rate: 32000
+    representation: raw
+    normalize: false
+    target_length_seconds: 10
+    window_selection: random
+
+dataset_config: configs/data_configs/data_base.yml
+output_dir: "./runs/beats_qformer_n226"
+run_name: beats_qformer_n226
+label_type: supervised
+preprocessing: null
+sr: 32000
+debug_mode: false
+logging: mlflow
+resume_from_checkpoint: null
+loss_function: cross_entropy
+training_params:
+  train_epochs: 1
+  lr: 0.001
+  batch_size: 16
+  optimizer: adamw
+  weight_decay: 0.01
+  amp: false
+seed: 42
+# num_workers=0: the qformer wrapper initializes CUDA + imports NatureLM code at build
+# time, which is not fork-safe; sequential data loading avoids DataLoader-worker crashes.
+num_workers: 0
+augmentations: []

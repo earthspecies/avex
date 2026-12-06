@@ -1,0 +1,125 @@
+# PAM fine-tune SMOKE data (2026-11-30): data_perch2_multihead_pseudo_unseen.yml (the src03 data) shrunk to ~18k training
+# rows for a few-hundred-step end-to-end test of configs/run_configs/perch2/pam/pam_ft_smoke.yml.
+train_datasets:
+  - dataset_name: audioset
+    version: "0.2.0"
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: parse_json_list
+        feature: labels
+      # Class-balanced subset: ~500 clips per AudioSet class -> 159,705 of 1,738,657 clips
+      # (median 543/class; Music 56,904 and Speech 41,566 remain via co-occurrence).
+      # Sizes for other caps: 100 -> 38k, 200 -> 73k, 300 -> 104k, 1000 -> 270k, 2000 -> 413k.
+      - type: cap_per_class
+        feature: labels
+        max_per_class: 5                # SMOKE: ~3k AudioSet clips, every class present
+      - type: select_columns
+        columns: [32khz_path, labels]
+
+  - dataset_name: xeno-canto
+    version: "0.2.0"
+    split: train_unseen
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, behavior, lifeStage, xc_id, relative_path, background_species_gbif]
+
+  - dataset_name: inaturalist
+    version: "0.2.0"
+    split: train_unseen
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, originals_path]
+
+  - dataset_name: animal-sound-archive
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, soundType, lifeStage, originals_path]
+
+  # Observation.org (permissively licensed subset, ~7.4k recordings / ~440 species). The dataset
+  # class is vendored in avex/data/observation_org_dataset.py until alp-data ships it.
+  - dataset_name: observation_org
+    split: train
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, relative_path]
+
+val_datasets:
+  - dataset_name: audioset
+    version: "0.2.0"
+    split: validation
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: parse_json_list
+        feature: labels
+      - type: select_columns
+        columns: [32khz_path, labels]
+
+  - dataset_name: xeno-canto
+    version: "0.2.0"
+    split: validation_unseen
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, behavior, lifeStage, relative_path]
+
+  - dataset_name: inaturalist
+    version: "0.2.0"
+    split: val_unseen
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, originals_path]
+
+  - dataset_name: animal-sound-archive
+    split: validation
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, soundType, lifeStage, originals_path]
+
+  # Observation.org (permissively licensed subset, ~7.4k recordings / ~440 species). The dataset
+  # class is vendored in avex/data/observation_org_dataset.py until alp-data ships it.
+  - dataset_name: observation_org
+    split: val
+    sample_rate: 32000
+    audio_max_length_seconds: 10
+    transformations:
+      - type: select_columns
+        columns: [32khz_path, canonical_name, lifeStage, relative_path]
+
+concatenate_train: true
+concatenate_val: true
+concatenate_method: soft
+
+transformations:
+  - type: multihead_targets
+    require_features: [32khz_path]   # rows without a 32 kHz file fall back to undecodable mp3/m4a originals
+    species_feature: canonical_name
+    species_denylist_path: configs/data_configs/perch2/species_sets/beans_zero_unseen_291.json
+    audioset_feature: labels
+    calltype_features: [behavior, soundType]
+    lifestage_features: [lifeStage]
+    source_feature: 32khz_path
+    source_exclude_if_present: labels   # AudioSet clips are not source-prediction classes
+    pseudolabel_path: /home/david_earthspecies_org/esp-data-dev/perch2/birdcode_pseudolabels/birdcode_thr040/*.parquet
+    pseudolabel_min_score: 0.4
+    # SMOKE: one training recording per species of the src03 label map (allowlist = all 14,748 species, so the species
+    # map - and the species / prototype heads loaded from the checkpoint - are identical to src03's); AudioSet kept.
+    species_allowlist_path: /home/david_earthspecies_org/esp-data-dev/perch2/pam/smoke_all_species.json
+    max_per_species: 1
+    allowlist_keep_unlabelled: true
